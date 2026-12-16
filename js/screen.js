@@ -49,7 +49,7 @@ export function detectScreen(source, w, h) {
   for (const [name, px] of Object.entries(border)) {
     const part = px.length / total;
     if (part < (name === 'vert' ? 0.4 : 0.6)) continue;
-    const key = uniform(px, 0.05);
+    const key = uniform(px, part > 0.7 ? 0.065 : 0.05); // un grand fond mal éclairé varie davantage
     if (key) return { key, name, partial: part < 0.8 };
   }
   if (inside.length > cw * ch * 0.08) {
@@ -167,4 +167,70 @@ export function trustMap(source, w, h, key, matte) {
     }
   }
   return out;
+}
+
+/* ---------- Couleur du fond en chaque endroit ---------- */
+
+const PLATE = 96;
+let plateCtx = null;
+
+/**
+ * Couleur du fond vert en chaque endroit de l'image, devinée derrière le sujet à partir de ses voisins.
+ * Compense un éclairage inégal. Renvoie null si presque rien n'est vert.
+ * @returns {{ data: Uint8Array, width: number, height: number } | null}
+ */
+export function plateMap(source, w, h, key) {
+  plateCtx ??= context();
+  const k = PLATE / Math.max(w, h), cw = Math.max(2, Math.round(w * k)), ch = Math.max(2, Math.round(h * k)), n = cw * ch;
+  const px = pixels(plateCtx, source, cw, ch);
+  const [ku, kv] = chroma(...key), len = Math.hypot(ku, kv) || 1, lk = luma(...key);
+  // Une case compte si elle est du fond pur : teinte du fond, et pas seulement un bord mélangé au sujet.
+  const sure = new Uint8Array(n);
+  let count = 0;
+  for (let i = 0; i < n; i++) {
+    const r = px[i * 4], g = px[i * 4 + 1], b = px[i * 4 + 2], [u, v] = chroma(r, g, b), y = luma(r, g, b);
+    const along = (u * ku + v * kv) / len, across = Math.abs(u * kv - v * ku) / len;
+    const full = along / len, lit = Math.min(3, Math.max(1, lk / Math.max(1, y)));
+    if (full > 0.22 && across < along * 0.35 && full * lit > 0.7) { sure[i] = 1; count++; }
+  }
+  if (count < n * 0.03) return null;
+  // Les cases au contact du sujet sont mélangées : on les écarte.
+  let level = { w: cw, h: ch, v: new Float32Array(n * 4) };
+  for (let y = 0, i = 0; y < ch; y++) {
+    for (let x = 0; x < cw; x++, i++) {
+      if (!sure[i] || (x && !sure[i - 1]) || (x < cw - 1 && !sure[i + 1]) || (y && !sure[i - cw]) || (y < ch - 1 && !sure[i + cw])) continue;
+      level.v.set([px[i * 4], px[i * 4 + 1], px[i * 4 + 2], 1], i * 4);
+    }
+  }
+  // Moyennes de plus en plus larges, puis on remplit les vides en redescendant.
+  const levels = [level];
+  while (level.w > 1 || level.h > 1) {
+    const { w: lw, h: lh, v } = level, nw = Math.max(1, lw >> 1), nh = Math.max(1, lh >> 1), up = new Float32Array(nw * nh * 4);
+    for (let y = 0; y < lh; y++) for (let x = 0; x < lw; x++) {
+      const a = (y * lw + x) * 4, b = (Math.min(nh - 1, y >> 1) * nw + Math.min(nw - 1, x >> 1)) * 4;
+      for (let c = 0; c < 4; c++) up[b + c] += v[a + c];
+    }
+    for (let i = 0; i < up.length; i += 4) if (up[i + 3] > 1) { const t = 1 / up[i + 3]; for (let c = 0; c < 4; c++) up[i + c] *= t; }
+    levels.push(level = { w: nw, h: nh, v: up });
+  }
+  if (!level.v[3]) return null;
+  for (let l = levels.length - 1; l >= 0; l--) {
+    const { w: lw, h: lh, v } = levels[l], over = levels[l + 1];
+    for (let y = 0; y < lh; y++) for (let x = 0; x < lw; x++) {
+      const a = (y * lw + x) * 4, t = v[a + 3];
+      if (t >= 1) continue;
+      if (!over) { for (let c = 0; c < 3; c++) v[a + c] /= t; continue; }
+      const u = Math.max(0, Math.min(over.w - 1, (x + 0.5) * over.w / lw - 0.5)), q = Math.max(0, Math.min(over.h - 1, (y + 0.5) * over.h / lh - 0.5));
+      const u0 = u | 0, q0 = q | 0, u1 = Math.min(over.w - 1, u0 + 1), q1 = Math.min(over.h - 1, q0 + 1), fu = u - u0, fq = q - q0;
+      for (let c = 0; c < 3; c++) {
+        const top = over.v[(q0 * over.w + u0) * 4 + c] * (1 - fu) + over.v[(q0 * over.w + u1) * 4 + c] * fu;
+        const low = over.v[(q1 * over.w + u0) * 4 + c] * (1 - fu) + over.v[(q1 * over.w + u1) * 4 + c] * fu;
+        v[a + c] += (top * (1 - fq) + low * fq) * (1 - t);
+      }
+      v[a + 3] = 1;
+    }
+  }
+  const data = new Uint8Array(n * 4);
+  for (let i = 0; i < n * 4; i++) data[i] = i % 4 === 3 ? 255 : Math.min(255, levels[0].v[i] + 0.5);
+  return { data, width: cw, height: ch };
 }

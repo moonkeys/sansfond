@@ -1,5 +1,5 @@
 import { Compositor } from './compositor.js';
-import { detectScreen, trustMap } from './screen.js';
+import { detectScreen, plateMap, trustMap } from './screen.js';
 import { Segmenter, steady } from './segmenter.js';
 import { Timeline, timecode } from './timeline.js';
 import { CropBox } from './crop.js';
@@ -17,7 +17,7 @@ const setRadio = (name, value) => radios(name).forEach((r) => { r.checked = r.va
 
 const DEFAULTS = {
   key: [0, 177, 64], tolerance: 35, softness: 80, shade: 40, spill: 100,
-  threshold: 50, hardness: 10, clean: true, grow: 0, feather: 0,
+  threshold: 50, hardness: 10, clean: true, grow: 0, feather: 0, detail: 100,
 };
 const SLIDERS = {
   chroma: [
@@ -31,13 +31,13 @@ const SLIDERS = {
     ['hardness', 'Netteté', 0, 100, 1, 'Plus haut : bords plus francs'],
   ],
   edge: [
+    ['detail', 'Finesse', 0, 100, 1, 'Retrouve les mèches de cheveux et le flou de mouvement'],
     ['grow', 'Épaisseur', -10, 10, 0.5, 'En pixels : négatif pour rétrécir, positif pour élargir'],
     ['feather', 'Adoucir', 0, 20, 0.5, 'En pixels'],
   ],
 };
-// La compression vidéo mélange sujet et fond sur le pixel du bord : on le rogne par défaut.
-const defaultsFor = (m, model) => ({
-  ...DEFAULTS, ...EDGES[model], model, grow: m.kind === 'video' ? -1 : 0, key: detectedKey ?? DEFAULTS.key,
+const defaultsFor = (model) => ({
+  ...DEFAULTS, ...EDGES[model], model, key: detectedKey ?? DEFAULTS.key,
 });
 // Le petit modèle hésite davantage autour du sujet : un masque plus tranché évite le halo.
 const EDGES = {
@@ -165,6 +165,12 @@ function trustOf({ mode, key }, frame, w, h, matte, entry) {
   return trust;
 }
 
+/** Donne au rendu l'image, et la couleur du fond vert en chaque endroit. */
+function setFrame(look, frame, w, h) {
+  compositor.setSource(frame, w, h);
+  compositor.setPlate(look.mode === 'ai' ? null : plateMap(frame, w, h, look.key));
+}
+
 /** Donne le masque au rendu et, en mode combiné, repère où la couleur doit l'emporter. */
 function applyMatte(look, frame, w, h, matte, entry) {
   compositor.setMatte(matte);
@@ -204,7 +210,7 @@ async function refreshAI() {
       else if (exact && cache.tag === tag) entry = cache.set(time, matte, false);
     }
     if (media === target && settings.mode !== 'chroma' && settings.model === model && media.crop === crop && !exporting && !cropping && !(target.video && !target.video.paused)) {
-      compositor.setSource(frame, frame.width, frame.height);
+      setFrame(settings, frame, frame.width, frame.height);
       applyMatte(settings, frame, frame.width, frame.height, matte, entry);
       if (target.video) touchAt(time);
       render();
@@ -235,7 +241,7 @@ async function playFrame(time) {
   const w = Math.max(2, Math.round(media.width * k)), h = Math.max(2, Math.round(media.height * k));
   const show = (frame, matte, entry) => {
     shownOrder = turn;
-    compositor.setSource(frame, w, h);
+    setFrame(settings, frame, w, h);
     if (matte) applyMatte(settings, frame, w, h, matte, entry);
     touchAt(time);
     render();
@@ -324,7 +330,7 @@ function refresh() {
   if (settings.mode !== 'chroma') { refreshAI(); return; }
   setStatus(null);
   timeline.setCache([]);
-  compositor.setSource(source(), media.width, media.height);
+  setFrame(settings, source(), media.width, media.height);
   if (media.video) touchAt(frameTime());
   render();
 }
@@ -496,7 +502,7 @@ async function openClip(clip, { quiet = false } = {}) {
   const mode = look?.mode ?? (!screen ? 'ai' : screen.partial ? 'mix' : 'chroma');
   // Inutile de finir de charger un modèle dont le nouveau fichier ne se servira pas.
   if (aiBusy && !quiet && (mode === 'chroma' || model !== settings.model)) segmenter.cancel();
-  Object.assign(settings, defaultsFor(media, model), { mode }, look);
+  Object.assign(settings, defaultsFor(model), { mode }, look);
   $('detected').textContent = (screen
     ? `Fond ${screen.name} reconnu.${screen.partial ? ' Il ne remplit pas l’image : l’IA enlève ce qui dépasse autour.' : ''}`
     : 'Pas de fond vert reconnu : le sujet est repéré automatiquement.')
@@ -1072,7 +1078,7 @@ for (const [group, list] of Object.entries(SLIDERS)) {
     number.oninput = () => { if (number.value !== '' && number.checkValidity()) set(+number.value); };
     number.onblur = () => row.sync();
     row.sync = () => { range.value = number.value = settings[name]; };
-    row.querySelector('label').ondblclick = () => { set(defaultsFor(media, settings.model)[name]); row.sync(); };
+    row.querySelector('label').ondblclick = () => { set(defaultsFor(settings.model)[name]); row.sync(); };
     host.append(row);
   }
 }
@@ -1115,7 +1121,7 @@ $('key').oninput = (e) => {
 $('dropper').onclick = () => setPicking(!picking);
 $('reset').onclick = () => {
   const { mode, model } = settings;
-  Object.assign(settings, defaultsFor(media, model), { mode });
+  Object.assign(settings, defaultsFor(model), { mode });
   syncControls();
   refresh();
 };
@@ -1216,7 +1222,7 @@ async function makeImage(type, signal) {
     signal.throwIfAborted();
     applyMatte(settings, bitmap, media.width, media.height, matted.matte);
   }
-  compositor.setSource(media.bitmap, media.width, media.height);
+  setFrame(settings, media.bitmap, media.width, media.height);
   compositor.render(settings, 'result');
   const blob = await new Promise((resolve) => canvas.toBlob(resolve, `image/${type}`, 0.92));
   if (!blob) throw new Error('L’image est trop grande pour être exportée par ce navigateur.');
@@ -1248,7 +1254,7 @@ async function makeVideo(type, signal, onProgress, safe) {
       applyMatte(frozen, frame, frame.width, frame.height, previous, entry);
     }
     touchAt(time);
-    compositor.setSource(frame, frame.width, frame.height);
+    setFrame(frozen, frame, frame.width, frame.height);
     compositor.render(frozen, 'result');
     if (compositor.lost) throw new Error('La carte graphique a été réinitialisée pendant l’export');
     return canvas;

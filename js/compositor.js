@@ -33,10 +33,9 @@ float keyAmount(vec2 c, vec2 key) {
 
 // 1. Alpha brut. Modes : 0 = couleur, 1 = IA, 2 = couleur dans l'écran vert et IA autour.
 const FRAG_ALPHA = `${COMMON}
-uniform sampler2D uSrc, uMatte, uTrust, uTouch;
+uniform sampler2D uSrc, uMatte, uTrust, uTouch, uPlate;
 uniform vec2 uPx;
 uniform int uMode;
-uniform vec3 uKey;
 uniform vec2 uRange, uCut;
 uniform float uShade;
 uniform vec4 uTouchRect;
@@ -52,9 +51,11 @@ void main() {
     c += texture(uSrc, uv + uPx * vec2( 0.75, -0.75)).rgb;
     c += texture(uSrc, uv + uPx * vec2(-0.75, -0.75)).rgb;
     c /= 6.0;
-    float s = keyAmount(chroma(c), chroma(uKey));
+    // Un fond vert n'est jamais éclairé partout pareil : on compare à sa couleur à cet endroit.
+    vec3 key = texture(uPlate, uv).rgb;
+    float s = keyAmount(chroma(c), chroma(key));
     // Le tissu à l'ombre est moins coloré : on le juge comme s'il était éclairé.
-    float lit = clamp(luma(uKey) / max(luma(c), 0.02), 1.0, 3.0);
+    float lit = clamp(luma(key) / max(luma(c), 0.02), 1.0, 3.0);
     s *= mix(1.0, lit, uShade * smoothstep(0.1, 0.3, s));
     a = clamp((uRange.y - s) / max(uRange.y - uRange.x, 1e-3), 0.0, 1.0);
   }
@@ -63,10 +64,67 @@ void main() {
     a *= uMode == 2 ? mix(m, 1.0, max(texture(uTrust, uv).r, touch.g)) : m;
   }
   if (uMode != 2) a = max(a, touch.g);
-  outColor = vec4(a * (1.0 - touch.r), 0.0, 0.0, 1.0);
+  a *= 1.0 - touch.r;
+  // Second canal : à quel point le pixel est hésitant.
+  outColor = vec4(a, 4.0 * a * (1.0 - a), 0.0, 1.0);
 }`;
 
-// 2. Rétrécir / élargir
+// 2. Couleurs sûres du sujet (uSide = 1) ou du fond (0), loin de tout bord. Les mipmaps de ce
+// résultat donnent, en chaque point, la couleur sûre la plus proche.
+const FRAG_SURE = `${COMMON}
+uniform sampler2D uSrc, uAlpha;
+uniform float uSide, uBand;
+uniform bool uBackWide;
+void main() {
+  // Le fond est pris jusqu'au contact du sujet : une ombre large y compte, une mèche fine s'y noie.
+  float a = texture(uAlpha, uv).r, wide = textureLod(uAlpha, uv, uBand).r;
+  float w = uSide > 0.5 ? smoothstep(0.96, 0.995, min(a, wide)) : 1.0 - smoothstep(0.005, 0.04, uBackWide ? max(a, wide) : a);
+  outColor = vec4(texture(uSrc, uv).rgb * w, w);
+}`;
+const NEAREST = `
+/** Couleur sûre la plus proche ; from : niveau de détail de départ, en puissances de deux. */
+vec4 nearest(sampler2D sure, vec2 p, float from) {
+  vec4 sum = vec4(0.0);
+  for (int i = 0; i < 8; i++) {
+    sum += textureLod(sure, p, from + float(i)) * (1.0 - min(sum.a, 1.0));
+    if (sum.a > 0.9) break;
+  }
+  return vec4(sum.rgb / max(sum.a, 1e-4), min(1.0, sum.a * 8.0));
+}`;
+
+// 3. Bords : chaque pixel hésitant est un mélange du sujet et du fond voisins ; on en retrouve la part.
+// C'est ce qui rend les mèches de cheveux et le flou de mouvement.
+const FRAG_REFINE = `${COMMON}
+${NEAREST}
+uniform sampler2D uSrc, uAlpha, uFront, uBack, uTouch;
+uniform float uBand, uDetail, uBusy, uSoft, uFrom;
+uniform vec4 uTouchRect;
+void main() {
+  float a = texture(uAlpha, uv).r;
+  float wide = textureLod(uAlpha, uv, uBand).r;
+  if (wide > 0.005 && wide < 0.995) {
+    vec3 c = texture(uSrc, uv).rgb;
+    vec4 f = nearest(uFront, uv, 0.0), b = nearest(uBack, uv, uFrom), around = nearest(uBack, uv, 3.0);
+    // Sujet et fond trop semblables, couleur étrangère aux deux, ou fond chargé de détails :
+    // on garde la première estimation.
+    vec3 d = f.rgb - b.rgb;
+    float span = max(dot(d, d), 1e-4), t = dot(c - b.rgb, d) / span;
+    vec3 off = c - b.rgb - t * d;
+    float trust = f.a * b.a * smoothstep(0.015, 0.06, span) * (1.0 - smoothstep(0.025, 0.12, dot(off, off) / span));
+    vec3 busy = b.rgb - around.rgb;
+    trust *= 1.0 - smoothstep(uBusy * 0.25, uBusy, dot(busy, busy));
+    trust *= smoothstep(0.005, 0.08, wide) * (1.0 - smoothstep(0.92, 0.995, wide));
+    // Seul un contour flou peut cacher du fond dans un pixel jugé opaque : sans cela, des cheveux gris
+    // passeraient pour un mélange de peau et de vert.
+    if (t < a) trust *= mix(1.0, smoothstep(0.08, 0.26, textureLod(uAlpha, uv, uSoft).g), smoothstep(0.5, 1.0, a));
+    a = mix(a, clamp((t - 0.03) / 0.94, 0.0, 1.0), trust * uDetail);
+    vec2 touch = texture(uTouch, uTouchRect.xy + uv * uTouchRect.zw).rg;
+    a = max(a, touch.g) * (1.0 - touch.r);
+  }
+  outColor = vec4(a, 4.0 * a * (1.0 - a), 0.0, 1.0);
+}`;
+
+// 4. Rétrécir / élargir
 const FRAG_MORPH = `${COMMON}
 uniform sampler2D uAlpha;
 uniform vec2 uPx;
@@ -85,7 +143,7 @@ void main() {
   outColor = vec4(a, 0.0, 0.0, 1.0);
 }`;
 
-// 3. Adoucir (flou gaussien séparable)
+// 5. Adoucir (flou gaussien séparable)
 const FRAG_BLUR = `${COMMON}
 uniform sampler2D uAlpha;
 uniform vec2 uDir;
@@ -100,13 +158,13 @@ void main() {
   outColor = vec4(sum / w, 0.0, 0.0, 1.0);
 }`;
 
-// 4. Couleur finale, alpha non prémultiplié
+// 6. Couleur finale, alpha non prémultiplié
 const FRAG_FINAL = `${COMMON}
-uniform sampler2D uSrc, uAlpha;
-uniform vec2 uPx;
+${NEAREST}
+uniform sampler2D uSrc, uAlpha, uFront, uBack;
 uniform int uMode, uView;
 uniform vec3 uKey;
-uniform float uSpill, uRadius;
+uniform float uSpill;
 uniform bool uClean;
 void main() {
   vec2 p = vec2(uv.x, 1.0 - uv.y);
@@ -117,31 +175,13 @@ void main() {
   if (a < 0.004) { outColor = vec4(0.0); return; }
   vec3 c = src.rgb;
 
-  if (uMode == 0) {
-    // Retire la part de fond mélangée aux pixels semi-transparents...
-    vec3 f = clamp((c - (1.0 - a) * uKey) / max(a, 0.15), 0.0, 1.0);
-    c = mix(c, f, uSpill);
-  } else if (uClean && a < 0.99) {
-    // Estime la vraie couleur du sujet et du fond autour du pixel pour éviter un liseré.
-    vec3 fSum = vec3(0.0), bSum = vec3(0.0);
-    float fw = 1e-4, bw = 1e-4;
-    for (int ring = 1; ring <= 5; ring++) {
-      float r = uRadius * float(ring) / 5.0;
-      for (int i = 0; i < 12; i++) {
-        float t = float(i) * 0.5235988 + float(ring) * 0.35;
-        vec2 q = p + uPx * r * vec2(cos(t), sin(t));
-        vec3 s = texture(uSrc, q).rgb;
-        float m = texture(uAlpha, q).r;
-        float wf = m * m * m, wb = (1.0 - m) * (1.0 - m);
-        fSum += s * wf; fw += wf;
-        bSum += s * wb; bw += wb;
-      }
-    }
-    if (fw > 0.05) {
-      vec3 f = fSum / fw;
-      vec3 b = bw > 0.05 ? bSum / bw : c;
-      c = clamp(f + a * (c - a * f - (1.0 - a) * b), 0.0, 1.0);
-    }
+  if (uClean && a < 0.995) {
+    // Retire la part de fond mélangée au pixel. Presque transparent, il n'en reste pas assez
+    // pour être fiable : on s'appuie alors sur la couleur du sujet voisin.
+    vec4 f = nearest(uFront, p, 0.0), b = nearest(uBack, p, 0.0);
+    vec3 own = clamp((c - (1.0 - a) * b.rgb) / max(a, 0.05), 0.0, 1.0);
+    vec3 clean = mix(own, mix(f.rgb, own, smoothstep(0.3, 1.0, a)), f.a);
+    c = mix(c, clean, b.a);
   }
   if (uMode != 1) {
     // ...puis le reflet coloré qui reste sur le sujet.
@@ -151,6 +191,10 @@ void main() {
   }
   outColor = vec4(c, a);
 }`;
+
+// Finesse du premier masque, en points sur le grand côté : en dessous, il faut regarder l'image.
+export const BAND = { ai: 240, chroma: 60 };
+const PASSES = 2;
 
 export class Compositor {
   constructor(canvas) {
@@ -172,9 +216,11 @@ export class Compositor {
   #setup() {
     const { gl } = this;
     this.programs = {
-      alpha: this.#program(FRAG_ALPHA), morph: this.#program(FRAG_MORPH),
-      blur: this.#program(FRAG_BLUR), final: this.#program(FRAG_FINAL),
+      alpha: this.#program(FRAG_ALPHA), sure: this.#program(FRAG_SURE), refine: this.#program(FRAG_REFINE),
+      morph: this.#program(FRAG_MORPH), blur: this.#program(FRAG_BLUR), final: this.#program(FRAG_FINAL),
     };
+    // Sans ce format, les couleurs voisines sont moins précises, mais tout fonctionne.
+    this.float = !!(gl.getExtension('EXT_color_buffer_float') ?? gl.getExtension('EXT_color_buffer_half_float'));
     gl.bindVertexArray(gl.createVertexArray());
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     this.maxSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
@@ -182,12 +228,14 @@ export class Compositor {
     this.matte = this.#texture();
     this.trust = this.#texture();
     this.touch = this.#texture();
+    this.plate = this.#texture();
     this.touchRect = [0, 0, 1, 1];
     this.targets = [];
     this.width = this.height = 0;
     this.setMatte(null);
     this.setTrust(null);
     this.setTouch(null);
+    this.setPlate(null);
   }
 
   #shader(type, code) {
@@ -228,15 +276,19 @@ export class Compositor {
     const gl = this.gl;
     this.canvas.width = this.width = w;
     this.canvas.height = this.height = h;
-    for (const t of this.targets) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fb); }
-    this.targets = [0, 1].map(() => {
+    for (const t of [...this.targets, ...this.sure ?? []]) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fb); }
+    const target = (tw, th, format) => {
       const tex = this.#texture();
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texStorage2D(gl.TEXTURE_2D, Math.floor(Math.log2(Math.max(tw, th))) + 1, format, tw, th);
       const fb = gl.createFramebuffer();
       gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-      return { tex, fb };
-    });
+      return { tex, fb, w: tw, h: th };
+    };
+    this.targets = [0, 1].map(() => target(w, h, gl.RG8));
+    // Couleurs voisines du sujet et du fond : la demi-définition suffit.
+    this.sure = [0, 1].map(() => target(Math.max(1, w >> 1), Math.max(1, h >> 1), this.float ? gl.RGBA16F : gl.RGBA8));
   }
 
   /** source : ImageBitmap, <video> ou canvas */
@@ -255,6 +307,15 @@ export class Compositor {
   /** Zones où la couleur décide seule, en mode combiné ; null : nulle part. */
   setTrust(map) {
     this.#grey(this.trust, map ?? { data: new Uint8Array([0]), width: 1, height: 1 });
+  }
+
+  /** Couleur du fond vert en chaque endroit : { data RGBA, width, height } ; null : celle des réglages. */
+  setPlate(map) {
+    const gl = this.gl;
+    this.hasPlate = !!map;
+    if (!map) return;
+    gl.bindTexture(gl.TEXTURE_2D, this.plate);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, map.width, map.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, map.data);
   }
 
   /** Retouches : canvas noir, rouge et vert, et la part [x, y, l, h] qui couvre l'image affichée. */
@@ -284,7 +345,7 @@ export class Compositor {
   #pass({ p, loc }, target, textures, set) {
     const gl = this.gl;
     gl.bindFramebuffer(gl.FRAMEBUFFER, target?.fb ?? null);
-    gl.viewport(0, 0, this.width, this.height);
+    gl.viewport(0, 0, target?.w ?? this.width, target?.h ?? this.height);
     gl.useProgram(p);
     Object.entries(textures).forEach(([name, tex], i) => {
       gl.activeTexture(gl.TEXTURE0 + i);
@@ -298,22 +359,49 @@ export class Compositor {
   }
 
   render(s, view = 'result') {
-    const gl = this.gl, { alpha, morph, blur, final } = this.programs;
+    const gl = this.gl, { alpha, sure, refine, morph, blur, final } = this.programs;
     const mode = { chroma: 0, ai: 1, mix: 2 }[s.mode];
     const key = s.key.map((v) => v / 255);
+    if (!this.hasPlate) { this.setPlate({ data: new Uint8Array([...s.key.map(Math.round), 255]), width: 1, height: 1 }); this.hasPlate = false; }
     const hi = 1 - (s.tolerance / 100) * 0.9, lo = hi * (1 - s.softness / 100) * 0.97;
     const half = 0.48 * (1 - s.hardness / 100) + 0.01, mid = 0.02 + (s.threshold / 100) * 0.96;
 
     let [cur, next] = this.targets;
     const swap = () => { [cur, next] = [next, cur]; };
-    this.#pass(alpha, cur, { uSrc: this.src, uMatte: this.matte, uTrust: this.trust, uTouch: this.touch }, (u) => {
+    this.#pass(alpha, cur, { uSrc: this.src, uMatte: this.matte, uTrust: this.trust, uTouch: this.touch, uPlate: this.plate }, (u) => {
       gl.uniform1i(u.uMode, mode);
-      gl.uniform3fv(u.uKey, key);
       gl.uniform2f(u.uRange, lo, hi);
       gl.uniform2f(u.uCut, Math.max(0, mid - half), Math.min(1, mid + half));
       gl.uniform1f(u.uShade, s.shade / 100);
       gl.uniform4fv(u.uTouchRect, this.touchRect);
     });
+    // Largeur de la zone hésitante, en niveaux de mipmap : un masque d'IA est bien plus flou que l'image.
+    const keyed = mode !== 1, [front, back] = this.sure, long = Math.max(this.width, this.height);
+    const band = Math.max(1, Math.log2(long / (keyed ? BAND.chroma : BAND.ai)));
+    const mips = (tex) => { gl.bindTexture(gl.TEXTURE_2D, tex); gl.generateMipmap(gl.TEXTURE_2D); };
+    const neighbours = () => {
+      mips(cur.tex);
+      for (const [target, side] of [[front, 1], [back, 0]]) {
+        this.#pass(sure, target, { uSrc: this.src, uAlpha: cur.tex }, (u) => { gl.uniform1f(u.uSide, side); gl.uniform1f(u.uBand, band); gl.uniform1i(u.uBackWide, keyed ? 0 : 1); });
+        mips(target.tex);
+      }
+    };
+    if (view !== 'original') {
+      neighbours();
+      // Chaque passage écarte des couleurs « sûres » celles qui étaient encore mélangées.
+      for (let i = 0; s.detail && i < PASSES; i++) {
+        this.#pass(refine, next, { uSrc: this.src, uAlpha: cur.tex, uFront: front.tex, uBack: back.tex, uTouch: this.touch }, (u) => {
+          gl.uniform1f(u.uBand, band);
+          gl.uniform1f(u.uSoft, Math.log2(long / 80));
+          gl.uniform1f(u.uDetail, s.detail / 100);
+          gl.uniform1f(u.uFrom, keyed ? 2.5 : 0);
+          gl.uniform1f(u.uBusy, mode === 0 ? 1 : keyed ? 0.01 : 0.001);
+          gl.uniform4fv(u.uTouchRect, this.touchRect);
+        });
+        swap();
+        neighbours();
+      }
+    }
     if (s.grow) {
       this.#pass(morph, next, { uAlpha: cur.tex }, (u) => gl.uniform1f(u.uGrow, s.grow));
       swap();
@@ -324,13 +412,12 @@ export class Compositor {
         swap();
       }
     }
-    this.#pass(final, null, { uSrc: this.src, uAlpha: cur.tex }, (u) => {
+    this.#pass(final, null, { uSrc: this.src, uAlpha: cur.tex, uFront: front.tex, uBack: back.tex }, (u) => {
       gl.uniform1i(u.uMode, mode);
       gl.uniform1i(u.uView, { result: 0, original: 1, matte: 2 }[view]);
       gl.uniform3fv(u.uKey, key);
       gl.uniform1f(u.uSpill, s.spill / 100);
       gl.uniform1i(u.uClean, s.clean ? 1 : 0);
-      gl.uniform1f(u.uRadius, Math.max(4, Math.max(this.width, this.height) / 110));
     });
   }
 }
