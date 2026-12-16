@@ -2,6 +2,7 @@ import { Compositor, detectScreen } from './compositor.js';
 import { Segmenter, steady } from './segmenter.js';
 import { Timeline, timecode } from './timeline.js';
 import { CropBox } from './crop.js';
+import { Pool } from './pool.js';
 
 const $ = (id) => document.getElementById(id);
 const main = $('main'), panel = $('panel'), canvas = $('canvas'), scroller = $('scroller');
@@ -49,15 +50,18 @@ const FORMATS = {
 };
 
 const settings = { ...DEFAULTS, mode: 'chroma', model: 'fast' };
+// Choix d'export, communs à tous les fichiers ; height : petit côté des vidéos, 0 = d'origine.
+const output = { image: 'png', video: 'webm', height: 0 };
 const segmenter = new Segmenter();
 let compositor = null;
-// { kind, file, name, full: { w, h }, crop: { x, y, w, h } | null, width, height (zone gardée),
+// { clip, kind, file, name, full: { w, h }, crop: { x, y, w, h } | null, width, height (zone gardée),
 //   bitmap? (recadré), whole? (bitmap entier), video?, url?, cut?, fps? }
 let media = null;
 let view = 'result';
 let detectedKey = null;
 let exporting = null;  // AbortController pendant un export
 let picking = false;
+let matted = null;     // { bitmap, model } de la photo dont le masque est affiché
 let realSize = false;
 let cropping = false;
 let reading = null;    // AbortController de la lecture des vignettes et du son
@@ -139,6 +143,7 @@ async function refreshAI() {
     if (media === target && settings.mode === 'ai' && settings.model === model && media.crop === crop && !exporting && !cropping) {
       compositor.setSource(frame, frame.width, frame.height);
       compositor.setMatte(matte);
+      matted = { bitmap: target.bitmap, model };
       render();
     }
     if (media === target) { setStatus(null); showError(null); }
@@ -226,51 +231,128 @@ async function readVideo(file) {
   return { kind: 'video', video, url, cut: { start: 0, end: video.duration }, width: video.videoWidth, height: video.videoHeight };
 }
 
-let opening = 0;
-async function openFile(file) {
-  if (!file || exporting) return;
+const isVideo = (file) => file.type.startsWith('video/') || /\.(mp4|m4v|mov|webm|mkv)$/i.test(file.name);
+const isMedia = (file) => isVideo(file) || file.type.startsWith('image/') || /\.(jpe?g|png|webp|avif|gif|bmp)$/i.test(file.name);
+
+const pool = new Pool($('pool'), { onSelect: (clip) => { if (clip !== media?.clip) openClip(clip); }, onRemove: removeClip });
+
+/** Ajoute des fichiers à la liste et ouvre le premier lisible. */
+async function addFiles(files) {
+  files = [...files];
+  if (!files.length || exporting) return;
+  const complain = (text) => {
+    if (media) showError(text);
+    else document.querySelector('.drop .hint').textContent = text;
+  };
   if (!compositor) {
     try { compositor = new Compositor(canvas); } catch (e) {
       console.error(e);
-      document.querySelector('.drop .hint').textContent = 'Votre navigateur ne propose pas WebGL 2, nécessaire au détourage. Essayez une version récente de Chrome, Edge ou Firefox.';
+      complain('Votre navigateur ne propose pas WebGL 2, nécessaire au détourage. Essayez une version récente de Chrome, Edge ou Firefox.');
       return;
     }
   }
+  const good = files.filter(isMedia);
+  if (!good.length) { complain('Aucune photo ou vidéo dans cette sélection. Pour un dossier, ouvrez-le et choisissez les fichiers.'); return; }
+
+  const added = good.map((file) => pool.add(file, isVideo(file) ? 'video' : 'image'));
+  syncPool();
+  readPosters(added);
+  const failed = [];
+  for (const clip of added) {
+    const error = await openClip(clip);
+    if (!error) { goTo('cut'); break; }
+    if (error === 'replaced') break; // un autre fichier a été choisi entre-temps
+    failed.push(`${clip.file.name} : ${error}`);
+    pool.remove(clip);
+  }
+  syncPool();
+  if (failed.length) complain(failed.join(' '));
+}
+
+function removeClip(clip) {
+  if (exporting || pool.clips.length < 2) return;
+  const i = pool.clips.indexOf(clip);
+  pool.remove(clip);
+  if (media?.clip === clip) openClip(pool.clips[Math.min(i, pool.clips.length - 1)]);
+  syncPool();
+}
+
+/** Vignettes et durées de la liste, l'une après l'autre. */
+let posters = Promise.resolve();
+function readPosters(clips) {
+  for (const clip of clips) {
+    posters = posters.then(async () => {
+      if (!pool.has(clip)) return;
+      if (clip.kind === 'image') {
+        const image = await createImageBitmap(clip.file, { resizeHeight: 80, resizeQuality: 'medium' });
+        pool.setThumb(clip, image);
+        image.close();
+      } else {
+        const { readPoster } = await import('./video.js');
+        const { canvas: shot, duration } = await readPoster(clip.file, 80);
+        if (shot) pool.setThumb(clip, shot);
+        pool.update(clip, { detail: seconds(duration) });
+      }
+    }).catch((e) => console.warn('Vignette illisible', clip.file.name, e));
+  }
+}
+
+/** Met de côté les réglages du fichier affiché, pour les retrouver en y revenant. */
+function stash() {
+  if (!media) return;
+  const { clip, cut, crop, ratio, fps } = media;
+  clip.saved = { look: { ...settings }, cut, crop, ratio, fps };
+}
+
+let opening = 0;
+/**
+ * Affiche un clip avec ses réglages, ou ceux devinés à la première ouverture.
+ * quiet : pendant l'export d'un lot, sans aperçu ni lecture de la timeline.
+ * Renvoie null si tout va bien, sinon le message d'erreur.
+ */
+async function openClip(clip, { quiet = false } = {}) {
+  if (exporting && !quiet) return 'replaced';
   const token = ++opening;
   showError(null);
-  let next;
+  let next, bitmap;
   try {
-    const isVideo = file.type.startsWith('video/') || /\.(mp4|m4v|mov|webm|mkv)$/i.test(file.name);
-    next = await (isVideo ? readVideo(file) : readImage(file));
+    next = await (clip.kind === 'video' ? readVideo(clip.file) : readImage(clip.file));
+    const crop = clip.saved?.crop;
+    bitmap = next.whole && crop
+      ? await createImageBitmap(next.whole, crop.x, crop.y, crop.w, crop.h, { premultiplyAlpha: 'none' })
+      : next.bitmap;
   } catch (e) {
-    if (token !== opening) return;
-    if (media) showError(e.message);
-    else document.querySelector('.drop .hint').textContent = e.message;
-    return;
+    if (token !== opening) return 'replaced';
+    if (!quiet && media) showError(`${clip.file.name} : ${e.message}`);
+    return e.message;
   }
-  if (token !== opening) { next.bitmap?.close(); if (next.url) URL.revokeObjectURL(next.url); return; }
+  if (token !== opening || !pool.has(clip)) { next.bitmap?.close(); if (next.url) URL.revokeObjectURL(next.url); return 'replaced'; }
 
+  stash();
   if (media?.video) { media.video.pause(); media.video.removeAttribute('src'); URL.revokeObjectURL(media.url); }
   // L'IA lit peut-être encore l'ancien bitmap : on le laisse au ramasse-miettes.
   if (cropping) closeCrop();
-  media = {
-    ...next, file, name: (file.name || 'image').replace(/\.[^.]+$/, '') || 'image',
-    full: { w: next.width, h: next.height }, crop: null, fps: 25,
-  };
-  $('filename').textContent = file.name || 'Image collée';
+  const { look, crop = null, ratio, fps = 25, cut = next.cut } = clip.saved ?? {};
+  const full = { w: next.width, h: next.height };
+  media = { ...next, clip, file: clip.file, name: clip.name, full, crop, ratio, fps, cut, bitmap };
+  $('filename').textContent = clip.file.name || 'Image collée';
 
-  const screen = detectScreen(media.bitmap ?? media.video, media.width, media.height);
+  const screen = detectScreen(next.whole ?? media.video, full.w, full.h);
   detectedKey = screen?.key ?? null;
-  const model = media.kind === 'video' ? 'live' : navigator.gpu ? 'precise' : 'fast';
+  media.width = crop?.w ?? full.w;
+  media.height = crop?.h ?? full.h;
+  const model = look?.model ?? (media.kind === 'video' ? 'live' : navigator.gpu ? 'precise' : 'fast');
+  const mode = look?.mode ?? (screen ? 'chroma' : 'ai');
   // Inutile de finir de charger un modèle dont le nouveau fichier ne se servira pas.
-  if (aiBusy && (screen || model !== settings.model)) segmenter.cancel();
-  Object.assign(settings, defaultsFor(media, model), { mode: screen ? 'chroma' : 'ai' });
+  if (aiBusy && !quiet && (mode === 'chroma' || model !== settings.model)) segmenter.cancel();
+  Object.assign(settings, defaultsFor(media, model), { mode }, look);
   $('detected').textContent = (screen
     ? `Fond ${screen.name} reconnu.`
     : 'Pas de fond vert reconnu : le sujet est repéré automatiquement.')
-    + (media.reduced ? ` Image réduite à ${media.width} × ${media.height} px pour tenir en mémoire.` : '');
+    + (media.reduced ? ` Image réduite à ${full.w} × ${full.h} px pour tenir en mémoire.` : '');
 
   $('format').replaceChildren(...FORMATS[media.kind].map(([v, label]) => new Option(label, v)));
+  $('format').value = output[media.kind];
   $('scale-row').hidden = media.kind !== 'video';
   main.dataset.kind = media.kind;
   updateFormatNote();
@@ -278,21 +360,60 @@ async function openFile(file) {
   if (!media.video) reading?.abort();
   $('change').hidden = false;
   main.dataset.state = 'ready';
-  goTo('cut');
+  pool.setCurrent(clip);
   setPicking(false);
   view = 'result';
   setRadio('view', view);
   realSize = false;
   $('zoom').setAttribute('aria-pressed', 'false');
   compositor.setMatte(null);
-  compositor.setSource(media.bitmap ?? media.video, media.width, media.height);
+  matted = null;
+  compositor.setSource(source(), media.width, media.height);
   syncControls();
   syncSize();
-  if (media.video) bindVideo(media.video);
+  syncPool();
+  if (media.video) bindVideo(media.video, quiet);
+  if (quiet) return null;
   refresh();
   // Pendant le premier calcul IA, on montre l'original plutôt qu'une zone vide.
   if (settings.mode === 'ai') render();
+  return null;
 }
+
+const plural = (n, word) => `${n} ${word}${n > 1 ? 's' : ''}`;
+
+/** Ce qui dépend du nombre de fichiers ouverts. */
+function syncPool() {
+  const { clips } = pool, many = clips.length > 1;
+  main.toggleAttribute('data-many', many);
+  $('pool').hidden = !many;
+  $('pool-count').textContent = plural(clips.length, 'fichier');
+  $('export-all').hidden = $('batch-note').hidden = !many;
+  $('export').classList.toggle('primary', !many);
+  $('export').classList.toggle('plain', many);
+  $('export-all').textContent = `Exporter les ${clips.length} fichiers`;
+  const groups = ['video', 'image'].map((kind) => {
+    const n = clips.filter((c) => c.kind === kind).length;
+    const label = FORMATS[kind].find(([v]) => v === output[kind])[1];
+    return n && `${plural(n, kind === 'video' ? 'vidéo' : 'photo')} en ${label}`;
+  }).filter(Boolean);
+  $('batch-note').textContent = `${groups.join(', ')}. ` + ('showDirectoryPicker' in window
+    ? 'Le navigateur vous demande d’abord un dossier : créez-en un, par exemple dans Téléchargements.'
+    : 'Votre navigateur peut vous demander d’autoriser plusieurs téléchargements.');
+  if (media) {
+    const others = clips.filter((c) => c !== media.clip && c.kind === media.kind).length;
+    $('share').hidden = !others;
+    $('apply-all').textContent = media.kind === 'video' ? 'Appliquer à toutes les vidéos' : 'Appliquer à toutes les photos';
+    $('apply-note').textContent = 'Copie la méthode et les réglages, pas le passage ni le recadrage.';
+    syncSummary();
+  }
+}
+
+$('apply-all').onclick = () => {
+  const others = pool.clips.filter((c) => c !== media.clip && c.kind === media.kind);
+  for (const c of others) c.saved = { ...c.saved, look: { ...settings } };
+  $('apply-note').textContent = `Réglages copiés sur ${plural(others.length, media.kind === 'video' ? 'autre vidéo' : 'autre photo').replace('autre ', others.length > 1 ? 'autres ' : 'autre ')}.`;
+};
 
 /* ---------- Vidéo : lecture ---------- */
 
@@ -353,7 +474,7 @@ function syncCut() {
   syncSummary();
 }
 
-function bindVideo(video) {
+function bindVideo(video, quiet) {
   const current = media;
   const onFrame = () => {
     if (media !== current) return;
@@ -381,6 +502,7 @@ function bindVideo(video) {
   updateTime();
 
   reading?.abort();
+  if (quiet) return;
   const { signal } = reading = new AbortController();
   // Après la mise en page, pour connaître la largeur de la piste.
   requestAnimationFrame(async () => {
@@ -459,9 +581,10 @@ function syncSize() {
   const { width, height } = media, short = Math.min(width, height);
   $('dims').textContent = `${size(width, height)} px`;
   $('scale').replaceChildren(
-    new Option(`D’origine (${size(width, height)})`, 1),
-    ...[1080, 720, 480].filter((s) => s < short).map((s) => new Option(`${s}p, plus léger`, s / short)),
+    new Option(`D’origine (${size(width, height)})`, 0),
+    ...[1080, 720, 480].filter((s) => s < short).map((s) => new Option(`${s}p, plus léger`, s)),
   );
+  $('scale').value = output.height && output.height < short ? output.height : 0;
   $('crop-open').textContent = media.crop ? 'Modifier le recadrage' : 'Recadrer l’image';
   $('crop-clear').hidden = !media.crop;
   layout();
@@ -526,6 +649,7 @@ async function setCrop(rect) {
 /** Affiche la zone gardée ; en attendant le nouveau masque, on la montre telle quelle. */
 function showKept() {
   compositor.setMatte(null);
+  matted = null;
   compositor.setSource(source(), media.width, media.height);
   syncSize();
   render();
@@ -653,27 +777,34 @@ function updateFormatNote() {
   const f = FORMATS[media.kind].find(([v]) => v === $('format').value);
   $('format-note').textContent = f[2];
 }
-$('format').onchange = updateFormatNote;
+/** Taille visée pour l'image exportée ; les vidéos déjà plus petites ne sont pas agrandies. */
+function scaleOf(m) {
+  const short = Math.min(m.width, m.height);
+  return m.kind === 'video' && output.height && output.height < short ? output.height / short : 1;
+}
+
+$('format').onchange = () => { output[media.kind] = $('format').value; updateFormatNote(); syncPool(); };
+$('scale').onchange = () => { output.height = +$('scale').value; syncSummary(); };
 
 function syncSummary() {
-  const k = +$('scale').value || 1, even = (v) => (k < 1 ? Math.round((v * k) / 2) * 2 : v);
+  const k = scaleOf(media), even = (v) => (k < 1 ? Math.round((v * k) / 2) * 2 : v);
   const rows = [['Image', `${size(even(media.width), even(media.height))} px`]];
+  let label = 'Télécharger l’image';
   if (media.video) {
     const length = media.cut.end - media.cut.start;
     rows.unshift(['Durée', seconds(length)]);
     rows.push(['Images', `${Math.round(length * media.fps)} à ${String(media.fps).replace('.', ',')} i/s`]);
-    $('export').textContent = `Télécharger ${seconds(length)} de vidéo`;
-  } else $('export').textContent = 'Télécharger l’image';
+    label = `Télécharger ${seconds(length)} de vidéo`;
+  }
+  $('export').textContent = pool.clips.length > 1 ? 'Télécharger ce fichier seulement' : label;
   $('summary').replaceChildren(...rows.flatMap((row) => row.map((text, i) => {
     const el = document.createElement(i ? 'dd' : 'dt');
     el.textContent = text;
     return el;
   })));
 }
-$('scale').onchange = syncSummary;
 
-
-function save(blob, name) {
+function download(blob, name) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = name;
@@ -681,102 +812,167 @@ function save(blob, name) {
   setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
 }
 
-async function exportImage(type) {
-  if (settings.mode === 'ai' && aiBusy) throw new Error('Le détourage n’est pas terminé. Patientez quelques secondes.');
-  compositor.render(settings, 'result');
-  const blob = await new Promise((resolve) => canvas.toBlob(resolve, `image/${type}`, 0.92));
-  render();
-  if (!blob) throw new Error('L’image est trop grande pour être exportée par ce navigateur.');
-  save(blob, `${media.name}-sans-fond.${type}`);
+/** Écrit dans le dossier choisi, sans jamais remplacer un fichier déjà présent. */
+async function writeTo(folder, blob, name) {
+  const [, base, ext] = name.match(/^(.*)(\.[^.]+)$/);
+  const taken = (n) => folder.getFileHandle(n).then(() => true, (e) => {
+    if (e.name === 'NotFoundError') return false;
+    if (e.name === 'TypeMismatchError') return true;
+    throw e;
+  });
+  let free = name;
+  for (let i = 2; await taken(free); i++) free = `${base}-${i}${ext}`;
+  const handle = await folder.getFileHandle(free, { create: true });
+  try {
+    const out = await handle.createWritable();
+    await out.write(blob);
+    await out.close();
+  } catch (e) {
+    await folder.removeEntry(free).catch(() => {});
+    throw e;
+  }
 }
 
-async function exportVideo(type) {
-  const { file, name, video, cut, crop } = media;
-  const scale = +$('scale').value;
-  exporting = new AbortController();
-  const { signal } = exporting;
-  video.pause();
-  setStatus(null);
-  setPicking(false);
-  $('controls').disabled = true;
-  $('export-controls').hidden = true;
-  $('exporting').hidden = false;
-  $('transport').inert = $('timeline').inert = $('change').inert = $('crop-toggle').inert = true;
-  const progress = (p) => {
-    $('export-bar').value = p;
-    const elapsed = (performance.now() - started) / 1000;
-    const left = p > 0.03 && elapsed > 3 ? (elapsed / p) * (1 - p) : null;
-    $('export-text').textContent = `${Math.floor(p * 100)} %`
-      + (left === null ? '' : left < 60 ? `, encore ${Math.ceil(left)} s` : `, encore ${Math.ceil(left / 60)} min`);
-  };
-  const started = performance.now();
-  progress(0);
+async function makeImage(type, signal) {
+  if (settings.mode === 'ai' && (matted?.bitmap !== media.bitmap || matted.model !== settings.model)) {
+    compositor.setMatte(await segmenter.run(media.bitmap, media.width, media.height, settings.model, false));
+    setStatus(null);
+    signal.throwIfAborted();
+  }
+  compositor.setSource(media.bitmap, media.width, media.height);
+  compositor.render(settings, 'result');
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, `image/${type}`, 0.92));
+  if (!blob) throw new Error('L’image est trop grande pour être exportée par ce navigateur.');
+  return { blob, ext: type };
+}
 
+async function makeVideo(type, signal, onProgress) {
+  const { file, name, cut, crop } = media;
+  const scale = scaleOf(media);
   const frozen = { ...settings, grow: settings.grow * scale, feather: settings.feather * scale };
   let previous = null;
   const renderFrame = async (frame) => {
     signal.throwIfAborted();
     if (frozen.mode === 'ai') {
+      const first = !previous;
       previous = steady(await segmenter.run(frame, frame.width, frame.height, frozen.model, true), previous);
+      if (first) setStatus(null); // le modèle est chargé
       compositor.setMatte(previous);
     }
     compositor.setSource(frame, frame.width, frame.height);
     compositor.render(frozen, 'result');
     return canvas;
   };
-
-  try {
-    const { exportWebM, exportPngSequence } = await import('./video.js');
-    const options = { file, name, range: cut, scale, crop, renderFrame, onProgress: progress, signal };
-    if (type === 'webm') {
-      const { blob, lostAudio } = await exportWebM(options);
-      save(blob, `${name}-sans-fond.webm`);
-      if (lostAudio) showError('La vidéo est exportée, mais sans le son : ce navigateur ne sait pas le convertir.');
-    } else {
-      const { blob } = await exportPngSequence(options);
-      save(blob, `${name}-sans-fond.zip`);
-    }
-  } finally {
-    exporting = null;
-    setStatus(null);
-    $('controls').disabled = false;
-    $('export-controls').hidden = false;
-    $('exporting').hidden = true;
-    $('transport').inert = $('timeline').inert = $('change').inert = $('crop-toggle').inert = false;
-    refresh();
-  }
+  const { exportWebM, exportPngSequence } = await import('./video.js');
+  const options = { file, name, range: cut, scale, crop, renderFrame, onProgress, signal };
+  if (type === 'webm') return { ...await exportWebM(options), ext: 'webm' };
+  return { ...await exportPngSequence(options), ext: 'zip' };
 }
 
-$('export').onclick = async () => {
+function setExporting(on) {
+  exporting = on ? new AbortController() : null;
+  $('controls').disabled = on;
+  $('export-controls').hidden = on;
+  $('exporting').hidden = !on;
+  for (const id of ['transport', 'timeline', 'change', 'crop-toggle', 'pool']) $(id).inert = on;
+  if (on) { media.video?.pause(); setPicking(false); }
+  setStatus(null);
+}
+
+/** Exporte les clips l'un après l'autre. Un échec n'arrête pas les suivants. */
+async function exportClips(clips, folder) {
+  const shown = media.clip, many = clips.length > 1;
+  setExporting(true);
+  const { signal } = exporting;
+  // Sans cela, la mise en veille de l'écran peut interrompre un long export.
+  const awake = await navigator.wakeLock?.request('screen').catch(() => null);
+  const failed = [], mute = [];
+  for (const clip of pool.clips) pool.update(clip, { state: clips.includes(clip) ? 'wait' : null });
+  try {
+    for (const [i, clip] of clips.entries()) {
+      if (signal.aborted) break;
+      pool.update(clip, { state: 'run' });
+      const started = performance.now();
+      const progress = (p) => {
+        $('export-bar').value = p;
+        const elapsed = (performance.now() - started) / 1000;
+        const left = p > 0.03 && elapsed > 3 ? (elapsed / p) * (1 - p) : null;
+        $('export-text').textContent = (many ? `Fichier ${i + 1} sur ${clips.length}, ${clip.file.name} : ` : '')
+          + `${Math.floor(p * 100)} %`
+          + (left === null ? '' : left < 60 ? `, encore ${Math.ceil(left)} s` : `, encore ${Math.ceil(left / 60)} min`);
+      };
+      progress(0);
+      try {
+        if (media.clip !== clip) {
+          const error = await openClip(clip, { quiet: true });
+          if (error) throw new Error(error);
+        }
+        const type = output[clip.kind];
+        const { blob, ext, lostAudio } = await (clip.kind === 'image' ? makeImage(type, signal) : makeVideo(type, signal, progress));
+        const name = `${clip.name}-sans-fond.${ext}`;
+        if (folder) await writeTo(folder, blob, name); else download(blob, name);
+        if (lostAudio) mute.push(clip.file.name);
+        pool.update(clip, { state: 'done' });
+      } catch (e) {
+        if (signal.aborted || e.name === 'AbortError') break;
+        console.error(clip.file.name, e);
+        failed.push(many ? `${clip.file.name} : ${e.message}` : e.message);
+        pool.update(clip, { state: 'error', error: e.message });
+      }
+    }
+  } finally {
+    awake?.release().catch(() => {});
+    for (const clip of clips) if (clip.state === 'wait' || clip.state === 'run') pool.update(clip, { state: null });
+    setExporting(false);
+    if (media.clip !== shown) await openClip(shown); else refresh();
+  }
+  if (signal.aborted) return;
+  const notes = [];
+  if (failed.length) notes.push(many ? `${failed.length} sur ${clips.length} en échec. ${failed.join(' ')}` : failed[0]);
+  if (mute.length) notes.push(`Exporté sans le son, que ce navigateur ne sait pas convertir : ${mute.join(', ')}.`);
+  showError(notes.join(' '));
+}
+
+$('export').onclick = () => {
   if (!media || exporting) return;
   showError(null);
-  $('export').disabled = true;
-  try {
-    const type = $('format').value;
-    await (media.kind === 'image' ? exportImage(type) : exportVideo(type));
-  } catch (e) {
-    if (e.name !== 'AbortError') { console.error(e); showError(e.message); }
-  } finally {
-    $('export').disabled = false;
-  }
+  exportClips([media.clip]);
 };
-$('cancel').onclick = () => exporting?.abort();
+$('export-all').onclick = async () => {
+  if (!media || exporting) return;
+  showError(null);
+  let folder = null;
+  if ('showDirectoryPicker' in window) {
+    try {
+      folder = await showDirectoryPicker({ id: 'sansfond', mode: 'readwrite', startIn: 'downloads' });
+    } catch (e) {
+      if (e.name !== 'AbortError') showError(`Ce dossier n’est pas accessible. Choisissez-en un autre. Détail : ${e.message}`);
+      return;
+    }
+  }
+  if (!exporting) exportClips([...pool.clips], folder);
+};
+$('cancel').onclick = () => {
+  exporting?.abort();
+  // Un modèle en cours de chargement ou une photo en cours de calcul retarderait l'arrêt.
+  if (!$('status').hidden || media.kind === 'image') segmenter.cancel();
+};
 addEventListener('beforeunload', (e) => { if (exporting) e.preventDefault(); });
 
 /* ---------- Entrées de fichiers ---------- */
 
 $('pick').onclick = $('change').onclick = () => $('file').click();
-$('file').onchange = (e) => { openFile(e.target.files[0]); e.target.value = ''; };
+$('file').onchange = (e) => { addFiles(e.target.files); e.target.value = ''; };
 addEventListener('paste', (e) => {
-  const file = [...(e.clipboardData?.files ?? [])].find((f) => /^(image|video)\//.test(f.type));
-  if (file) { e.preventDefault(); openFile(file); }
+  const files = [...(e.clipboardData?.files ?? [])].filter(isMedia);
+  if (files.length) { e.preventDefault(); addFiles(files); }
 });
 let depth = 0;
 const dragging = (on) => document.body.classList.toggle('dragging', on);
 addEventListener('dragenter', (e) => { e.preventDefault(); depth++; dragging(true); });
 addEventListener('dragleave', () => { if (--depth <= 0) { depth = 0; dragging(false); } });
 addEventListener('dragover', (e) => e.preventDefault());
-addEventListener('drop', (e) => { e.preventDefault(); depth = 0; dragging(false); openFile(e.dataTransfer.files[0]); });
+addEventListener('drop', (e) => { e.preventDefault(); depth = 0; dragging(false); addFiles(e.dataTransfer.files); });
 
 /* ---------- Démarrage ---------- */
 

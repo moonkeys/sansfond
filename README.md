@@ -7,6 +7,7 @@ Tout se passe dans le navigateur : aucun fichier n'est envoyé sur un serveur.
 
 - **Fond vert ou bleu** : couleur reconnue automatiquement, pipette, tolérance, retrait des reflets. Aperçu en temps réel.
 - **Sans fond vert** : détourage par IA, avec trois modèles, du plus rapide au plus précis.
+- **Plusieurs fichiers à la fois** : photos et vidéos mélangées, réglages propres à chacune ou copiés sur toutes, export de tout le lot dans un dossier (Chrome, Edge) ou en téléchargements successifs. Un fichier en échec n'arrête pas les autres.
 - **Passage à garder** : timeline avec vignettes, son et timecode ; seul le passage choisi est calculé et exporté.
 - **Recadrage** : cadre libre ou 16:9, 9:16, 1:1, 4:5, pour les photos et les vidéos.
 - **Export photo** : PNG ou WebP transparent.
@@ -67,6 +68,7 @@ Sur un PC portable à deux cartes graphiques, Chrome utilise souvent la moins pu
 | Fichier | Rôle |
 |---|---|
 | `js/app.js` | Interface et état |
+| `js/pool.js` | Liste des fichiers ouverts |
 | `js/timeline.js` | Règle, vignettes, forme d'onde, coupes |
 | `js/crop.js` | Cadre de recadrage |
 | `js/compositor.js` | Incrustation, contours et couleurs (WebGL 2), détection du fond vert |

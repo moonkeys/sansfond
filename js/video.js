@@ -51,6 +51,18 @@ async function frameRate(track) {
   return Math.abs(near - rate) / near < 0.03 ? near : Math.max(1, Math.round(rate) || 25);
 }
 
+/** Une image représentative et la durée, pour la liste des fichiers. */
+export async function readPoster(file, height) {
+  const { input, track } = await open(file);
+  try {
+    const first = await track.getFirstTimestamp(), duration = await input.computeDuration();
+    const shot = await new CanvasSink(track, { height }).getCanvas(Math.max(first, Math.min(1, duration / 3)));
+    return { canvas: shot?.canvas, duration };
+  } finally {
+    input.dispose();
+  }
+}
+
 /** Alimente la timeline : cadence, puis vignettes, puis forme d'onde, au fil de la lecture. */
 export async function readTimeline({ file, duration, count, height, signal, onRate, onThumb, onPeaks }) {
   const { input, track } = await open(file);

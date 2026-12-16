@@ -13,18 +13,23 @@
   <header class="top">
     <h1>Sansfond</h1>
     <p id="filename">Vos fichiers restent sur votre appareil.</p>
-    <button id="change" class="plain" hidden>Ouvrir un autre fichier</button>
+    <button id="change" class="plain" hidden>Ajouter des fichiers</button>
   </header>
 
-  <input id="file" type="file" accept="image/*,video/*,.mkv,.mov" hidden>
+  <input id="file" type="file" accept="image/*,video/*,.mkv,.mov" multiple hidden>
 
   <main id="main" data-state="empty" data-page="cut">
+    <section id="pool" class="pool" aria-label="Fichiers ouverts" hidden>
+      <h2 id="pool-count"></h2>
+      <ul></ul>
+    </section>
+
     <section class="stage" aria-label="Viewer">
       <div id="drop" class="drop">
         <h2>Enlevez le fond de vos photos et vidéos</h2>
         <p>Avec un fond vert, ou sans&nbsp;: le site reconnaît votre image et choisit la bonne méthode.</p>
-        <button id="pick" class="primary">Choisir un fichier</button>
-        <p class="hint">Vous pouvez aussi le déposer ici ou coller une image.</p>
+        <button id="pick" class="primary">Choisir des fichiers</button>
+        <p class="hint">Un seul ou plusieurs à la fois. Vous pouvez aussi les déposer ici, ou coller une image.</p>
       </div>
 
       <div class="viewer">
@@ -130,6 +135,12 @@
           <div class="sliders" data-sliders="edge"></div>
           <button id="reset" type="button" class="plain">Rétablir les réglages</button>
         </details>
+
+        <details open id="share" hidden>
+          <summary>Autres fichiers</summary>
+          <button id="apply-all" type="button" class="plain"></button>
+          <p id="apply-note" class="note" role="status"></p>
+        </details>
       </fieldset>
 
       <div data-page="export" class="export">
@@ -139,6 +150,8 @@
           <p id="format-note" class="note"></p>
           <label id="scale-row">Définition <select id="scale"></select></label>
           <dl id="summary"></dl>
+          <button id="export-all" type="button" class="primary" hidden></button>
+          <p id="batch-note" class="note" hidden></p>
           <button id="export" type="button" class="primary">Télécharger</button>
         </fieldset>
         <div id="exporting" hidden>
