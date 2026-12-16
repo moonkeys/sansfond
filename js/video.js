@@ -1,7 +1,7 @@
 // Lecture image par image et export vidéo avec transparence.
 import {
   ALL_FORMATS, AudioBufferSink, AudioBufferSource, BlobSource, BufferTarget, CanvasSink, EncodedPacket,
-  EncodedVideoPacketSource, Input, MovOutputFormat, Output, Quality, StreamTarget, VideoSample, VideoSampleSink, VideoSampleSource,
+  EncodedPacketSink, EncodedVideoPacketSource, Input, MovOutputFormat, Output, Quality, StreamTarget, VideoSample, VideoSampleSink, VideoSampleSource,
   WebMOutputFormat, canEncodeAudio, canEncodeVideo,
 } from 'https://cdn.jsdelivr.net/npm/mediabunny@1.66.8/dist/bundles/mediabunny.min.mjs';
 import { ZipBuilder } from './zip.js';
@@ -117,13 +117,27 @@ async function frameRate(track) {
   return Math.abs(near - rate) / near < 0.03 ? near : Math.max(1, Math.round(rate) || 25);
 }
 
-/** Une image représentative et la durée, pour la liste des fichiers. */
+/** Poids de chaque image d'une vidéo, transparence comprise : [{ time, bytes, key }]. */
+export async function packetSizes(blob) {
+  const { input, track } = await open(blob);
+  try {
+    const list = [];
+    for await (const p of new EncodedPacketSink(track).packets(undefined, undefined, { metadataOnly: true })) {
+      list.push({ time: p.timestamp, bytes: p.byteLength + (p.sideData.alphaByteLength ?? 0), key: p.type === 'key' });
+    }
+    return list;
+  } finally {
+    input.dispose();
+  }
+}
+
+/** Une image représentative et de quoi estimer l'export, pour la liste des fichiers. */
 export async function readPoster(file, height) {
-  const { input, track } = await open(file);
+  const { input, track, area } = await open(file);
   try {
     const first = await track.getFirstTimestamp(), duration = await input.computeDuration();
     const shot = await new CanvasSink(track, { height }).getCanvas(Math.max(first, Math.min(1, duration / 3)));
-    return { canvas: shot?.canvas, duration };
+    return { canvas: shot?.canvas, duration, width: area.w, height: area.h, fps: await frameRate(track), sound: !!(await input.getPrimaryAudioTrack()) };
   } finally {
     input.dispose();
   }

@@ -6,6 +6,9 @@ export class Segmenter {
   #id = 0;
   onProgress = () => {};
   onReady = () => {};
+  /** onPace(modèle, secondes) : durée d'un calcul, hors chargement. */
+  onPace = () => {};
+  #last = null; // { model, at } du dernier résultat
 
   #start() {
     const w = new Worker(new URL('./segment.worker.js', import.meta.url), { type: 'module' });
@@ -14,6 +17,10 @@ export class Segmenter {
       if (data.type === 'ready') return this.onReady(data);
       const job = this.#pending.get(data.id);
       this.#pending.delete(data.id);
+      const now = performance.now();
+      // Le premier calcul d'un modèle compte son chargement.
+      if (job?.video && data.type === 'result' && this.#last?.model === job.model) this.onPace(job.model, (now - Math.max(this.#last.at, job.sent)) / 1000);
+      if (job) this.#last = { model: job.model, at: now };
       if (data.type === 'result') job?.resolve(data.matte);
       else job?.reject(new Error(data.message));
     };
@@ -22,7 +29,7 @@ export class Segmenter {
       for (const job of this.#pending.values()) job.reject(new Error(e.message || 'Le module IA n’a pas pu démarrer'));
       this.#pending.clear();
       w.terminate();
-      this.#worker = null;
+      this.#worker = this.#last = null;
     };
     this.#worker = w;
   }
@@ -30,7 +37,7 @@ export class Segmenter {
   /** Abandonne le calcul ou le téléchargement en cours (changement de modèle ou de méthode). */
   cancel() {
     this.#worker?.terminate();
-    this.#worker = null;
+    this.#worker = this.#last = null;
     for (const job of this.#pending.values()) job.reject(new DOMException('Détourage interrompu', 'AbortError'));
     this.#pending.clear();
   }
@@ -46,7 +53,7 @@ export class Segmenter {
     if (!this.#worker) this.#start();
     return new Promise((resolve, reject) => {
       const id = ++this.#id;
-      this.#pending.set(id, { resolve, reject });
+      this.#pending.set(id, { resolve, reject, model, video, sent: performance.now() });
       this.#worker.postMessage({ id, model, bitmap, video }, [bitmap]);
     });
   }

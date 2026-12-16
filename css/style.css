@@ -210,6 +210,7 @@ main[data-many] { grid-template: "pool stage panel" minmax(0, 1fr) "timeline tim
 .panel[data-mode="chroma"] [data-mode="ai mix"], .panel[data-mode="ai"] [data-mode="chroma mix"] { display: none; }
 .note { color: var(--soft); text-wrap: pretty; }
 .note:empty { display: none; }
+.note.warn { color: #ff9d8a; }
 .key { display: flex; gap: 8px; }
 .key input { width: 44px; height: 28px; padding: 2px; border: 1px solid var(--edge); border-radius: var(--radius); background: var(--raised); cursor: pointer; }
 

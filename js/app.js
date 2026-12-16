@@ -5,6 +5,7 @@ import { Timeline, timecode } from './timeline.js';
 import { CropBox } from './crop.js';
 import { Pool } from './pool.js';
 import { MatteCache } from './cache.js';
+import { Stopwatch, about, estimate, learnPace, learnResult, learnTrial, sampleRanges, weigh, weight } from './estimate.js';
 import { kept, lengthOf, pieceAt, pieces, split, tidy, toggle } from './cut.js';
 import { TouchLayer, needsTrack, trackStroke } from './touch.js';
 import { Selector, drawObjects, followObject, proposals } from './select.js';
@@ -64,6 +65,7 @@ const settings = { ...DEFAULTS, mode: 'chroma', model: 'fast' };
 // Choix d'export, communs à tous les fichiers ; height : petit côté des vidéos, 0 = d'origine.
 const output = { image: 'png', video: 'webm', height: 0 };
 const segmenter = new Segmenter();
+segmenter.onPace = learnPace;
 let compositor = null;
 // { clip, kind, file, name, full: { w, h }, crop: { x, y, w, h } | null, width, height (zone gardée),
 //   bitmap? (recadré), whole? (bitmap entier), video?, url?, cut?, fps? }
@@ -170,15 +172,15 @@ function trustOf({ mode, key }, frame, w, h, matte, entry) {
 }
 
 /** Donne au rendu l'image, et la couleur du fond vert en chaque endroit. */
-function setFrame(look, frame, w, h) {
-  compositor.setSource(frame, w, h);
-  compositor.setPlate(look.mode === 'ai' ? null : plateMap(frame, w, h, look.key));
+function setFrame(look, frame, w, h, stage = compositor) {
+  stage.setSource(frame, w, h);
+  stage.setPlate(look.mode === 'ai' ? null : plateMap(frame, w, h, look.key));
 }
 
 /** Donne le masque au rendu et, en mode combiné, repère où la couleur doit l'emporter. */
-function applyMatte(look, frame, w, h, matte, entry) {
-  compositor.setMatte(matte);
-  compositor.setTrust(trustOf(look, frame, w, h, matte, entry));
+function applyMatte(look, frame, w, h, matte, entry, stage = compositor) {
+  stage.setMatte(matte);
+  stage.setTrust(trustOf(look, frame, w, h, matte, entry));
 }
 
 function aiFailed(target, e) {
@@ -228,7 +230,7 @@ async function refreshAI() {
     aiBusy = false;
     const again = aiDirty || media !== target;
     aiDirty = false;
-    if (again) refreshAI(); else prepare();
+    if (again) refreshAI(); else { prepare(); syncEstimate(); }
   }
 }
 
@@ -281,7 +283,7 @@ function prepare() {
   preparing?.abort();
   preparing = null;
   // Le modèle le plus précis est trop lourd pour tourner sans qu'on le demande.
-  if (!media?.video || !media.video.paused || exporting || cropping || settings.mode === 'chroma' || settings.model === 'precise') return;
+  if (!media?.video || !media.video.paused || exporting || cropping || trying || settings.mode === 'chroma' || settings.model === 'precise') return;
   prepareTimer = setTimeout(async () => {
     const { signal } = preparing = new AbortController();
     const target = media, look = { mode: settings.mode, key: settings.key }, { model } = settings;
@@ -307,7 +309,7 @@ function prepare() {
           }
           trustOf(look, frame, frame.width, frame.height, entry.matte, entry);
           previous = entry.matte;
-          if (performance.now() - drawn > 300) { drawn = performance.now(); timeline.setCache(cache.times); }
+          if (performance.now() - drawn > 300) { drawn = performance.now(); timeline.setCache(cache.times); syncEstimate(); }
           if (cache.full) return;
         }
         if (signal.aborted) return;
@@ -461,8 +463,11 @@ function readPosters(clips) {
         image.close();
       } else {
         const { readPoster } = await import('./video.js');
-        const { canvas: shot, duration } = await readPoster(clip.file, 80);
+        const { canvas: shot, ...info } = await readPoster(clip.file, 80), { duration } = info;
         if (shot) pool.setThumb(clip, shot);
+        const screen = shot && detectScreen(shot, shot.width, shot.height);
+        clip.info = { ...info, mode: !screen ? 'ai' : screen.partial ? 'mix' : 'chroma' };
+        syncEstimate();
         pool.update(clip, { detail: seconds(duration) });
       }
     }).catch((e) => console.warn('Vignette illisible', clip.file.name, e));
@@ -1043,16 +1048,16 @@ const touches = new TouchLayer();
 
 const isObject = (s) => s.kind === 'object';
 
-function paintTouch(time = media.video ? frameTime() : 0) {
+function paintTouch(time = media.video ? frameTime() : 0, stage = compositor) {
   const { full: { w, h }, crop, strokes } = media, drawn = strokes.filter((s) => !isObject(s));
   const part = crop ? [crop.x / w, crop.y / h, crop.w / w, crop.h / h] : [0, 0, 1, 1];
-  compositor.setTouch(drawn.length ? touches.draw(drawn, w, h, time) : null, part);
-  compositor.setObjects(drawObjects(strokes.filter(isObject), time));
+  stage.setTouch(drawn.length ? touches.draw(drawn, w, h, time) : null, part);
+  stage.setObjects(drawObjects(strokes.filter(isObject), time));
   $('touch-undo').disabled = $('touch-clear').disabled = !strokes.length;
 }
 
 /** Met à jour les retouches qui bougent ; les autres sont déjà en place. */
-function touchAt(time) { if (media.strokes.some((s) => s.track || s.partial)) paintTouch(time); }
+function touchAt(time, stage) { if (media.strokes.some((s) => s.track || s.partial)) paintTouch(time, stage); }
 
 let tracking = null; // { target, stroke, stop, done }
 function stopTracking() { tracking?.stop.abort(); tracking = null; $('track-note').textContent = ''; }
@@ -1284,6 +1289,7 @@ function goTo(page) {
     if (b.dataset.go === page) b.setAttribute('aria-current', 'page');
     else b.removeAttribute('aria-current');
   }
+  if (page === 'export') readSpare().then(syncEstimate); else planTrial();
 }
 document.querySelectorAll('[data-go]').forEach((b) => { b.onclick = () => goTo(b.dataset.go); });
 
@@ -1390,25 +1396,177 @@ function scaleOf(m) {
 $('format').onchange = () => { output[media.kind] = $('format').value; updateFormatNote(); syncPool(); keepMeta(); };
 $('scale').onchange = () => { output.height = +$('scale').value; syncSummary(); keepMeta(); };
 
-const weight = (n) => (n < 1e9 ? `${Math.max(1, Math.round(n / 1e6))} Mo` : `${(n / 1e9).toFixed(1).replace('.', ',')} Go`);
+/* Estimation : un essai sur quelques images du fichier affiché, dans un rendu à part pour ne pas toucher à l'aperçu. */
+
+let trial = null;      // { key, result, failed } : dernier essai du fichier affiché
+let trying = null;     // essai en cours
+let trialTimer = 0, trialStage = null;
+
+const outSize = (m, k = scaleOf(m)) => [m.width, m.height].map((v) => (k < 1 ? Math.round((v * k) / 2) * 2 : v));
+/** Poids du son par seconde : 128 kbit/s en WebM, non compressé en ProRes, aucun dans un ZIP d'images. */
+const soundRate = (type, on) => (!on ? 0 : type === 'webm' ? 16e3 : type === 'prores' ? 192e3 : 0);
+
+/** De quoi reconnaître un essai encore valable : tout ce qui change le temps ou le poids. */
+const trialKey = () => [media.session, output[media.kind], scaleOf(media), JSON.stringify([settings, media.crop, media.kind === 'video' && kept(media.cut)]), media.strokes.length, matted?.bitmap === media.bitmap && matted?.model].join();
+
+function planOf(clip) {
+  const shown = clip === media?.clip, type = output[clip.kind];
+  if (clip.kind === 'image') return shown ? { type, image: true } : null;
+  const { look, crop, cut, fps } = shown ? { look: settings, ...media } : clip.saved ?? {}, { info } = clip;
+  if (!info) return null;
+  const frame = { kind: 'video', width: crop?.w ?? info.width, height: crop?.h ?? info.height }, [w, h] = outSize(frame);
+  const length = cut ? lengthOf(cut) : info.duration, frames = Math.max(1, Math.round(length * (fps ?? info.fps)));
+  const ready = shown && cache.tag === cacheTag() ? Math.min(frames, cache.times.filter((t) => kept(cut).some(([a, b]) => t >= a - 0.02 && t < b)).length) : 0;
+  return { type, mode: look?.mode ?? info.mode, model: look?.model ?? 'live', pixels: w * h, frames, length, ready, sound: soundRate(type, info.sound) };
+}
+function estimateOf(clip) {
+  const plan = planOf(clip);
+  if (!plan) return null;
+  if (clip !== media?.clip) return estimate(plan);
+  if (trial?.key !== trialKey()) return null; // l'essai du fichier affiché arrive, inutile d'annoncer un chiffre de moindre qualité
+  return plan.image ? trial.result : estimate(plan, trial.result);
+}
+
+/** Relance l'essai si quelque chose a changé ; seulement sur la page Exporter, pour ne pas ralentir le montage. */
+function planTrial() {
+  clearTimeout(trialTimer);
+  if (!media || exporting || main.dataset.page !== 'export') { trying?.abort(); return; }
+  const key = trialKey();
+  if (trial?.key === key || trying?.key === key) return;
+  trying?.abort();
+  trialTimer = setTimeout(() => runTrial(key), 400);
+}
+
+async function runTrial(key) {
+  const job = trying = Object.assign(new AbortController(), { key }), target = media;
+  preparing?.abort(); // deux calculs à la fois fausseraient la mesure
+  let result = null;
+  try {
+    result = await (media.kind === 'image' ? tryImage(job.signal) : tryVideo(job.signal));
+  } catch (e) {
+    if (!job.signal.aborted) console.warn('Estimation impossible', e);
+  } finally {
+    if (trying === job) trying = null;
+  }
+  if (media !== target || exporting) return;
+  if (!job.signal.aborted) trial = { key, result, failed: !result };
+  if (!trying) prepare();
+  syncEstimate();
+}
+
+/** Une photo se compte exactement : on l'exporte pour de bon. */
+async function tryImage(signal) {
+  if (settings.mode !== 'chroma' && matted?.bitmap !== media.bitmap) return null;
+  const [w, h] = [media.width, media.height], stage = await trialCanvas();
+  if (settings.mode !== 'chroma') applyMatte(settings, media.bitmap, w, h, matted.matte, undefined, stage);
+  else { stage.setMatte(null); stage.setTrust(null); }
+  paintTouch(0, stage);
+  setFrame(settings, media.bitmap, w, h, stage);
+  stage.render(settings, 'result');
+  const blob = await new Promise((resolve) => stage.canvas.toBlob(resolve, `image/${output.image}`, 0.92));
+  signal.throwIfAborted();
+  return blob && { bytes: blob.size };
+}
+
+async function trialCanvas() {
+  if (trialStage?.lost) trialStage = null;
+  return trialStage ??= new Compositor(document.createElement('canvas'));
+}
+
+async function tryVideo(signal) {
+  const { file, name, cut, crop, fps } = media, type = output.video, scale = scaleOf(media), look = { ...settings, grow: settings.grow * scale, feather: settings.feather * scale };
+  const ranges = sampleRanges(kept(cut), fps), stage = await trialCanvas(), watch = new Stopwatch();
+  const { exportWebM, exportPngSequence, exportProRes } = await import('./video.js');
+  const same = cache.tag === cacheTag(), known = new Map(); // à défaut de tous les masques, un par bout suffit pour juger du poids
+  let frames = 0;
+  stage.setMatte(null);
+  stage.setTrust(null);
+  if (look.mode !== 'chroma') {
+    for (const [a] of ranges) {
+      const entry = same ? cache.get(a + 0.5 / fps, 1 / fps) : null;
+      if (entry) { known.set(a, entry.matte); continue; }
+      const { smallFrames } = await import('./video.js');
+      for await (const { canvas: frame } of smallFrames({ file, crop, start: a, end: a + 0.5 / fps, long: look.model === 'live' ? 512 : 1024, signal })) {
+        known.set(a, await segmenter.run(frame, frame.width, frame.height, look.model, true));
+        // Au premier calcul, le chargement du modèle fausse la durée : on recommence.
+        if (known.size === 1) await segmenter.run(frame, frame.width, frame.height, look.model, true);
+        break;
+      }
+      setStatus(null);
+      signal.throwIfAborted();
+    }
+  }
+  paintTouch(cut.start, stage);
+  const renderFrame = async (frame, time) => {
+    signal.throwIfAborted();
+    watch.tick(time, 1 / fps);
+    frames++;
+    if (look.mode !== 'chroma') {
+      const [start] = ranges.findLast(([a]) => time >= a - 0.5 / fps) ?? ranges[0];
+      applyMatte(look, frame, frame.width, frame.height, (same && cache.get(time, 0.5 / fps)?.matte) ?? known.get(start) ?? known.values().next().value, undefined, stage);
+    }
+    touchAt(time, stage);
+    setFrame(look, frame, frame.width, frame.height, stage);
+    stage.render(look, 'result');
+    return stage.canvas;
+  };
+  const options = { file, name, ranges, scale, crop, renderFrame, onProgress: () => {}, signal };
+  const { blob, release } = await (type === 'webm' ? exportWebM(options) : type === 'prores'
+    ? exportProRes({ ...options, readPixels: (buffer) => stage.read(buffer) }) : exportPngSequence(options));
+  try {
+    const result = { seconds: watch.stop(), ...await weigh(blob, type, frames, ranges) };
+    if (type === 'prores' && media.clip.info?.sound) result.bytes = Math.max(0, result.bytes - 192e3 / fps); // le son est compté à part
+    learnTrial({ type, mode: look.mode, pixels: stage.width * stage.height }, result);
+    return result;
+  } finally {
+    release?.();
+  }
+}
+
+let spare = Infinity; // place que le navigateur peut encore utiliser
+const readSpare = async () => {
+  const { quota = Infinity, usage = 0 } = await navigator.storage?.estimate?.().catch(() => ({})) ?? {};
+  spare = quota - usage;
+};
+
+/** Temps et poids annoncés, pour ce fichier et pour le lot. */
+function syncEstimate() {
+  if (!media) return;
+  planTrial();
+  const own = estimateOf(media.clip), busy = trial?.key !== trialKey();
+  const row = (id, text) => { if (!$(id)) return; $(id).textContent = text; $(id).previousElementSibling.hidden = $(id).hidden = !text; };
+  row('est-time', own ? `environ ${about(own.seconds)}` : busy ? 'calcul…' : '');
+  row('est-weight', own ? `${media.video ? 'environ ' : ''}${weight(own.bytes)}` : busy ? 'calcul…' : '');
+  const { clips } = pool, all = clips.map((c) => (c === media.clip ? own : c.kind === 'video' ? estimateOf(c) : null)).filter((e) => e?.seconds);
+  const videos = clips.filter((c) => c.kind === 'video').length, known = clips.length > 1 && videos && all.length === videos;
+  const sum = (name) => all.reduce((n, e) => n + e[name], 0);
+  $('batch-total').hidden = !known;
+  if (known) $('batch-total').textContent = `${videos === clips.length ? 'En tout' : videos > 1 ? 'Pour les vidéos' : 'Pour la vidéo'} : environ ${about(sum('seconds'))} et ${weight(sum('bytes'))}.`;
+  const need = Math.max(own?.bytes ?? 0, ...all.map((e) => e.bytes));
+  $('low-space').hidden = need < spare;
+  if (need >= spare) $('low-space').textContent = `Le navigateur ne dispose que de ${weight(Math.max(0, spare))} sur ce disque : libérez de la place, raccourcissez le passage ou réduisez la définition.`;
+}
 
 function syncSummary() {
-  const k = scaleOf(media), even = (v) => (k < 1 ? Math.round((v * k) / 2) * 2 : v);
-  const rows = [['Image', `${size(even(media.width), even(media.height))} px`]];
+  const rows = [['Image', `${size(...outSize(media))} px`]];
   let action = 'Télécharger l’image';
   if (media.video) {
     const length = lengthOf(media.cut);
     rows.unshift(['Durée', seconds(length)]);
     rows.push(['Images', `${Math.round(length * media.fps)} à ${String(media.fps).replace('.', ',')} i/s`]);
     action = `Télécharger ${seconds(length)} de vidéo`;
-    if (output.video === 'prores') rows.push(['Poids', `jusqu’à ${weight(even(media.width) * even(media.height) * length * media.fps * 0.7)}`]);
+    rows.push(['Temps', '', 'est-time']);
   }
+  rows.push(['Poids', '', 'est-weight']);
   label('export', pool.clips.length > 1 ? 'Télécharger ce fichier seulement' : action);
-  $('summary').replaceChildren(...rows.flatMap((row) => row.map((text, i) => {
-    const el = document.createElement(i ? 'dd' : 'dt');
-    el.textContent = text;
-    return el;
-  })));
+  $('summary').replaceChildren(...rows.flatMap(([name, text, id]) => {
+    const dt = document.createElement('dt'), dd = document.createElement('dd');
+    dt.textContent = name;
+    dd.textContent = text;
+    if (id) dd.id = id;
+    return [dt, dd];
+  }));
+  syncEstimate();
 }
 
 function download(blob, name) {
@@ -1500,7 +1658,7 @@ function setExporting(on) {
   $('export-controls').hidden = on;
   $('exporting').hidden = !on;
   for (const id of ['transport', 'timeline', 'change', 'crop-toggle', 'pool']) $(id).inert = on;
-  if (on) { media.video?.pause(); dropTools(); prepare(); }
+  if (on) { media.video?.pause(); dropTools(); prepare(); planTrial(); }
   setStatus(null);
 }
 
@@ -1560,7 +1718,7 @@ async function exportClips(clips, folder) {
       };
       progress(0);
       try {
-        const type = output[clip.kind];
+        const type = output[clip.kind], guess = estimateOf(clip);
         let result = null;
         for (let safe = false; !result; safe = true) {
           try {
@@ -1577,6 +1735,7 @@ async function exportClips(clips, folder) {
             for (let wait = 0; compositor.lost && wait < 50; wait++) await new Promise((resolve) => { setTimeout(resolve, 100); });
           }
         }
+        if (clip.kind === 'video' && !media.strokes.length) learnResult(type, guess, (performance.now() - started) / 1000);
         const { blob, ext, lostAudio, release } = result, name = `${clip.name}-sans-fond.${ext}`;
         if (folder) {
           try {
@@ -1604,6 +1763,7 @@ async function exportClips(clips, folder) {
     for (const clip of clips) if (clip.state === 'wait' || clip.state === 'run') pool.update(clip, { state: null });
     setExporting(false);
     if (media.clip !== shown) await openClip(shown); else refresh();
+    readSpare().then(syncEstimate);
   }
   if (signal.aborted) return;
   const done = clips.length - failed.length;
