@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sansfond : détourer photos et vidéos</title>
+  <meta name="description" content="Enlevez le fond de vos photos et vidéos, avec ou sans fond vert, et exportez-les en transparence. Tout est traité dans votre navigateur.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2300b140'/%3E%3Cpath d='M16 0h10a6 6 0 0 1 6 6v20a6 6 0 0 1-6 6H16z' fill='%23fff'/%3E%3Cpath d='M16 0h8v8h-8zM24 8h8v8h-8zM16 16h8v8h-8zM24 24h8v2a6 6 0 0 1-6 6h-2z' fill='%23bbb'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="css/style.css">
+  <script type="module" src="js/app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <h1>Sansfond</h1>
+    <p>Vos fichiers restent sur votre appareil.</p>
+    <button id="change" class="plain" hidden>Ouvrir un autre fichier</button>
+  </header>
+
+  <input id="file" type="file" accept="image/*,video/*,.mkv,.mov" hidden>
+
+  <main id="main" data-state="empty">
+    <section class="stage" aria-label="Aperçu">
+      <div id="drop" class="drop">
+        <h2>Enlevez le fond de vos photos et vidéos</h2>
+        <p>Avec un fond vert, ou sans&nbsp;: le site reconnaît votre image et choisit la bonne méthode.</p>
+        <button id="pick" class="primary">Choisir un fichier</button>
+        <p class="hint">Vous pouvez aussi le déposer ici ou coller une image.</p>
+      </div>
+
+      <div class="viewer">
+        <div class="bar">
+          <div class="seg" role="radiogroup" aria-label="Affichage">
+            <label><input type="radio" name="view" value="result" checked><span>Résultat</span></label>
+            <label><input type="radio" name="view" value="original"><span>Original</span></label>
+            <label><input type="radio" name="view" value="matte"><span>Masque</span></label>
+          </div>
+          <div class="backs" role="radiogroup" aria-label="Fond de l’aperçu">
+            <label title="Damier"><input type="radio" name="back" value="checker" checked aria-label="Damier"><span class="checker"></span></label>
+            <label title="Noir"><input type="radio" name="back" value="#000000" aria-label="Noir"><span style="background:#000"></span></label>
+            <label title="Blanc"><input type="radio" name="back" value="#ffffff" aria-label="Blanc"><span style="background:#fff"></span></label>
+            <label title="Magenta"><input type="radio" name="back" value="#d6007a" aria-label="Magenta"><span style="background:#d6007a"></span></label>
+          </div>
+          <button id="zoom" class="plain" aria-pressed="false">Taille réelle</button>
+        </div>
+        <div id="scroller" class="scroller checker" tabindex="0" aria-label="Image en cours">
+          <canvas id="canvas"></canvas>
+        </div>
+        <div id="status" class="status" role="status" hidden>
+          <span id="status-text"></span>
+          <progress id="status-bar" max="1" hidden></progress>
+        </div>
+        <div id="transport" class="transport" hidden>
+          <button id="play" class="plain">Lire</button>
+          <input id="seek" type="range" min="0" max="1" step="0.001" value="0" aria-label="Position dans la vidéo">
+          <output id="time"></output>
+          <button id="sound" class="plain" aria-pressed="false">Son</button>
+        </div>
+      </div>
+    </section>
+
+    <form id="panel" class="panel" aria-label="Réglages">
+      <fieldset id="controls">
+        <section>
+          <h2>Méthode</h2>
+          <div class="seg wide" role="radiogroup" aria-label="Méthode">
+            <label><input type="radio" name="mode" value="chroma"><span>Fond vert</span></label>
+            <label><input type="radio" name="mode" value="ai"><span>Sans fond vert</span></label>
+          </div>
+          <p id="detected" class="note"></p>
+        </section>
+
+        <section data-mode="chroma">
+          <h2>Couleur à enlever</h2>
+          <div class="key">
+            <input id="key" type="color" value="#00b140" aria-label="Couleur à enlever">
+            <button id="dropper" type="button" class="plain" aria-pressed="false">Prélever dans l’image</button>
+          </div>
+          <div class="sliders" data-sliders="chroma"></div>
+        </section>
+
+        <section data-mode="ai">
+          <h2>Sujet</h2>
+          <div class="choices">
+            <label><input type="radio" name="model" value="precise"><span><b>Tout type de sujet</b>Objets, animaux, personnes. Plus précis, plus lent.<small id="size-precise"></small></span></label>
+            <label><input type="radio" name="model" value="fast"><span><b>Personnes seulement</b>Rapide, adapté aux portraits et aux vidéos.<small id="size-fast"></small></span></label>
+          </div>
+          <div class="sliders" data-sliders="ai"></div>
+          <label class="check"><input id="clean" type="checkbox" checked> Nettoyer la couleur des contours</label>
+        </section>
+
+        <section>
+          <h2>Contour</h2>
+          <div class="sliders" data-sliders="edge"></div>
+          <button id="reset" type="button" class="plain">Rétablir les réglages</button>
+        </section>
+      </fieldset>
+
+      <section class="export">
+        <h2>Exporter</h2>
+        <fieldset id="export-controls">
+          <select id="format" aria-label="Format d’export"></select>
+          <p id="format-note" class="note"></p>
+          <button id="export" type="button" class="primary">Télécharger</button>
+        </fieldset>
+        <div id="exporting" hidden>
+          <progress id="export-bar" max="1" value="0" aria-label="Progression de l’export"></progress>
+          <p id="export-text" class="note"></p>
+          <button id="cancel" type="button" class="plain">Annuler l’export</button>
+        </div>
+        <p id="message" class="message" role="alert" hidden></p>
+      </section>
+    </form>
+  </main>
+</body>
+</html>
