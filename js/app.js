@@ -5,7 +5,7 @@ import { Timeline, timecode } from './timeline.js';
 import { CropBox } from './crop.js';
 import { Pool } from './pool.js';
 import { MatteCache } from './cache.js';
-import { Stopwatch, about, estimate, learnPace, learnResult, learnTrial, sampleRanges, weigh, weight } from './estimate.js';
+import { Stopwatch, about, estimate, learnPace, learnResult, learnTrial, paceOf, sampleRanges, weigh, weight } from './estimate.js';
 import { kept, lengthOf, pieceAt, pieces, split, tidy, toggle } from './cut.js';
 import { TouchLayer, needsTrack, trackStroke } from './touch.js';
 import { Selector, drawObjects, followObject, proposals } from './select.js';
@@ -1062,7 +1062,15 @@ function paintTouch(time = media.video ? frameTime() : 0, stage = compositor) {
 /** Met à jour les retouches qui bougent ; les autres sont déjà en place. */
 function touchAt(time, stage) { if (media.strokes.some((s) => s.track || s.partial)) paintTouch(time, stage); }
 
-let tracking = null; // { target, stroke, stop, done }
+let tracking = null; // { target, stroke, part, stop, done }
+
+/** Secondes de suivi qu'un export devrait encore attendre. */
+const trackKind = (stroke) => (isObject(stroke) ? 'suivi-objet' : 'suivi-trait');
+function trackLeft() {
+  const { cut, strokes } = media;
+  return strokes.filter((s) => needsTrack(s, cut)).reduce((sum, s) => sum
+    + (cut.end - cut.start) * paceOf(trackKind(s), isObject(s) ? 5 : 1) * (1 - (tracking?.stroke === s ? tracking.part : 0)), 0);
+}
 function stopTracking() { tracking?.stop.abort(); tracking = null; $('track-note').textContent = ''; }
 
 /** Suit, l'un après l'autre, les traits qui ne couvrent pas encore tout le passage. */
@@ -1079,11 +1087,15 @@ function trackAll() {
   job.done = (async () => {
     for (let stroke; !signal.aborted && (stroke = waiting());) {
       job.stroke = stroke;
+      job.part = 0;
+      const began = performance.now(), anew = !stroke.track;
       try {
         const onProgress = (p) => {
           if (signal.aborted) return;
+          job.part = p;
           const text = `Suivi du mouvement : ${Math.round(p * 100)} %`;
           $('track-note').textContent = text;
+          if (main.dataset.page === 'export') syncEstimate();
           if (exporting) setStatus(text, p);
         };
         const { file, cut } = target;
@@ -1092,6 +1104,7 @@ function trackAll() {
           : trackStroke({ file, stroke, cut, signal, key: stroke.key, onProgress })) ?? stroke.track;
         delete stroke.partial;
         if (!stroke.track) stroke.failed = true;
+        else if (anew) learnPace(trackKind(stroke), (performance.now() - began) / 1000 / (cut.end - cut.start));
       } catch (e) {
         // Ce qui est déjà suivi servira de point de départ la prochaine fois.
         if (stroke.partial) { stroke.track = stroke.partial; delete stroke.partial; }
@@ -1105,6 +1118,7 @@ function trackAll() {
     if (tracking === job) {
       tracking = null;
       $('track-note').textContent = target.strokes.some((s) => s.failed) ? 'Une retouche n’a pas pu être suivie : elle reste fixe.' : '';
+      if (media === target) syncEstimate();
     }
   })();
   return job.done;
@@ -1430,7 +1444,9 @@ function estimateOf(clip) {
   if (!plan) return null;
   if (clip !== media?.clip) return estimate(plan, clip.measure?.of === measureOf(plan) ? clip.measure.result : null);
   if (trial?.key !== trialKey()) return null; // l'essai du fichier affiché arrive, inutile d'annoncer un chiffre de moindre qualité
-  return plan.image ? trial.result : estimate(plan, trial.result);
+  if (plan.image) return trial.result;
+  const own = estimate(plan, trial.result);
+  return own && { ...own, seconds: own.seconds + trackLeft() };
 }
 
 /** Relance l'essai si quelque chose a changé ; seulement sur la page Exporter, pour ne pas ralentir le montage. */

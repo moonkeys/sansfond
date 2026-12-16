@@ -15,6 +15,7 @@ function learn(key, value, weight = 0.5) {
 
 /** Secondes par image d'un modèle d'IA, notées à chaque calcul. */
 export const learnPace = (model, seconds) => learn(`ia:${model}`, seconds, 0.2);
+export const paceOf = (name, usual) => rates[`ia:${name}`] ?? usual;
 
 /** Passages d'essai : trois petits bouts répartis dans ce qui sera exporté. */
 export function sampleRanges(ranges, fps, frames = 8) {
