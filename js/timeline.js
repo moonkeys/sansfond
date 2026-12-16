@@ -1,0 +1,174 @@
+// Timeline façon logiciel de montage : règle, vignettes, forme d'onde, tête de lecture, poignées.
+
+const STEPS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800];
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const pad = (n) => String(n).padStart(2, '0');
+
+/** HH:MM:SS:II, la dernière paire étant le numéro d'image dans la seconde. */
+export function timecode(t, fps) {
+  const base = Math.max(1, Math.round(fps));
+  const frames = Math.max(0, Math.round(t * fps));
+  const s = Math.floor(frames / base);
+  return [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60, frames % base].map(pad).join(':');
+}
+
+export class Timeline {
+  #thumbs = [];
+  #peaks = null;
+  #state = { duration: 1, fps: 25, time: 0, start: 0, end: 1, aspect: 16 / 9 };
+
+  /** onSeek(t) ; onCut('start' | 'end', t) */
+  constructor(root, { onSeek, onCut }) {
+    const q = (name) => root.querySelector(`[data-tl="${name}"]`);
+    this.el = Object.fromEntries(['lane', 'ruler', 'video', 'audio', 'before', 'after', 'range', 'start', 'end', 'head'].map((n) => [n, q(n)]));
+    this.root = root;
+
+    const timeAt = (e) => {
+      const box = this.el.lane.getBoundingClientRect();
+      return clamp((e.clientX - box.left) / box.width, 0, 1) * this.#state.duration;
+    };
+    this.el.lane.addEventListener('pointerdown', (e) => {
+      if (e.button) return;
+      const edge = e.target.closest('[data-edge]')?.dataset.edge;
+      const apply = (ev) => (edge ? onCut(edge, timeAt(ev)) : onSeek(timeAt(ev)));
+      this.el.lane.setPointerCapture(e.pointerId);
+      if (!edge) apply(e);
+      const move = (ev) => apply(ev);
+      const stop = () => {
+        this.el.lane.removeEventListener('pointermove', move);
+        this.el.lane.removeEventListener('pointerup', stop);
+        this.el.lane.removeEventListener('pointercancel', stop);
+      };
+      this.el.lane.addEventListener('pointermove', move);
+      this.el.lane.addEventListener('pointerup', stop);
+      this.el.lane.addEventListener('pointercancel', stop);
+    });
+
+    const keys = (name, act) => this.el[name].addEventListener('keydown', (e) => {
+      const { fps, duration } = this.#state;
+      const by = { ArrowLeft: -1, ArrowRight: 1, PageDown: -fps, PageUp: fps }[e.key];
+      const value = this.#state[name === 'head' ? 'time' : name];
+      if (by) act(clamp(value + (by * (e.shiftKey ? 10 : 1)) / fps, 0, duration));
+      else if (e.key === 'Home') act(0);
+      else if (e.key === 'End') act(duration);
+      else return;
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    keys('head', onSeek);
+    keys('start', (t) => onCut('start', t));
+    keys('end', (t) => onCut('end', t));
+    new ResizeObserver(() => this.draw()).observe(this.el.lane);
+  }
+
+  load(state) {
+    this.#thumbs = [];
+    this.#peaks = null;
+    Object.assign(this.#state, state);
+    this.root.dataset.audio = 'unknown';
+    this.update({});
+    this.draw();
+  }
+
+  /** Met à jour time, start, end ou fps. */
+  update(changes) {
+    const s = Object.assign(this.#state, changes);
+    const pct = (t) => `${(t / s.duration) * 100}%`;
+    const { head, start, end, before, after, range } = this.el;
+    head.style.left = pct(s.time);
+    start.style.left = range.style.left = pct(s.start);
+    end.style.left = pct(s.end);
+    before.style.width = pct(s.start);
+    range.style.right = after.style.width = pct(s.duration - s.end);
+    for (const [el, t] of [[head, s.time], [start, s.start], [end, s.end]]) {
+      el.setAttribute('aria-valuemin', 0);
+      el.setAttribute('aria-valuemax', s.duration.toFixed(2));
+      el.setAttribute('aria-valuenow', t.toFixed(2));
+      el.setAttribute('aria-valuetext', timecode(t, s.fps));
+    }
+    if ('fps' in changes) this.#drawRuler();
+  }
+
+  get thumbCount() {
+    const { lane, video } = this.el;
+    return clamp(Math.ceil(lane.clientWidth / Math.max(20, video.clientHeight * this.#state.aspect)), 1, 60);
+  }
+
+  addThumb(time, canvas) {
+    this.#thumbs.push({ time, canvas });
+    this.#drawThumbs();
+  }
+
+  setPeaks(peaks) {
+    this.#peaks = peaks;
+    this.root.dataset.audio = peaks ? 'yes' : 'none';
+    this.#drawWave();
+  }
+
+  draw() {
+    this.#drawRuler();
+    this.#drawThumbs();
+    this.#drawWave();
+  }
+
+  #context(canvas) {
+    const dpr = devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+    if (!w || !h) return null;
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+    return { ctx, w, h };
+  }
+
+  #drawRuler() {
+    const c = this.#context(this.el.ruler);
+    if (!c) return;
+    const { ctx, w, h } = c, { duration, fps } = this.#state;
+    const style = getComputedStyle(this.el.ruler);
+    const step = STEPS.find((s) => (s / duration) * w >= 84) ?? STEPS.at(-1);
+    ctx.fillStyle = ctx.strokeStyle = style.color;
+    ctx.font = `11px ${style.fontFamily}`;
+    ctx.textBaseline = 'top';
+    // À 29,97 i/s, une seconde de timecode (30 images) dure un peu plus d'une seconde réelle.
+    const minor = (step / 5) * (Math.max(1, Math.round(fps)) / fps);
+    for (let i = 0; i * minor <= duration + 1e-6; i++) {
+      const x = Math.round(((i * minor) / duration) * w) + 0.5, major = i % 5 === 0;
+      ctx.globalAlpha = major ? 0.7 : 0.35;
+      ctx.beginPath();
+      ctx.moveTo(x, h);
+      ctx.lineTo(x, h - (major ? 10 : 5));
+      ctx.stroke();
+      if (major && x < w - 50) {
+        ctx.globalAlpha = 1;
+        const tc = timecode(i * minor, fps);
+        ctx.fillText(step < 1 ? tc.slice(3) : tc.slice(duration >= 3600 ? 0 : 3, 8), x + 4, 3);
+      }
+    }
+  }
+
+  #drawThumbs() {
+    const c = this.#context(this.el.video);
+    if (!c || !this.#thumbs.length) return;
+    const { ctx, w, h } = c, { duration, aspect } = this.#state;
+    const tw = Math.max(20, h * aspect);
+    for (let x = 0; x < w; x += tw) {
+      const t = ((x + tw / 2) / w) * duration;
+      const best = this.#thumbs.reduce((a, b) => (Math.abs(b.time - t) < Math.abs(a.time - t) ? b : a));
+      ctx.drawImage(best.canvas, x, 0, tw, h);
+    }
+  }
+
+  #drawWave() {
+    const c = this.#context(this.el.audio);
+    if (!c || !this.#peaks) return;
+    const { ctx, w, h } = c, n = this.#peaks.length;
+    ctx.fillStyle = getComputedStyle(this.el.audio).color;
+    for (let x = 0; x < w; x += 2) {
+      let p = 0;
+      for (let i = Math.floor((x / w) * n); i < Math.max(Math.floor((x / w) * n) + 1, ((x + 2) / w) * n); i++) p = Math.max(p, this.#peaks[i] ?? 0);
+      const bar = Math.max(1, p * (h - 4));
+      ctx.fillRect(x, (h - bar) / 2, 1.25, bar);
+    }
+  }
+}

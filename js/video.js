@@ -1,6 +1,6 @@
 // Lecture image par image et export vidéo avec transparence.
 import {
-  ALL_FORMATS, BlobSource, BufferTarget, Conversion, Input, Output, Quality,
+  ALL_FORMATS, AudioBufferSink, BlobSource, BufferTarget, CanvasSink, Conversion, Input, Output, Quality,
   VideoSampleSink, WebMOutputFormat, canEncodeVideo,
 } from 'https://cdn.jsdelivr.net/npm/mediabunny@1.66.8/dist/bundles/mediabunny.min.mjs';
 import { ZipBuilder } from './zip.js';
@@ -11,7 +11,7 @@ export class UserError extends Error {}
 
 const abortError = () => new DOMException('Export annulé', 'AbortError');
 
-async function open(file, scale) {
+async function open(file, { scale = 1, crop = null } = {}) {
   if (!('VideoDecoder' in self)) {
     throw new UserError('Ce navigateur ne permet pas l’export vidéo. Utilisez une version récente de Chrome ou Edge.');
   }
@@ -23,34 +23,74 @@ async function open(file, scale) {
     if (!(await track.canDecode())) {
       throw new UserError(`Ce navigateur ne sait pas décoder cette vidéo (codec ${await track.getCodec() ?? 'inconnu'}). Convertissez-la en MP4 H.264.`);
     }
-    const even = (v) => Math.max(2, Math.round((v * scale) / 2) * 2);
-    const w = await track.getDisplayWidth(), h = await track.getDisplayHeight();
-    return { input, track, width: scale < 1 ? even(w) : w, height: scale < 1 ? even(h) : h };
+    const full = { x: 0, y: 0, w: await track.getDisplayWidth(), h: await track.getDisplayHeight() };
+    const area = crop ?? full;
+    const even = (v) => (scale < 1 ? Math.max(2, Math.round((v * scale) / 2) * 2) : v);
+    return { input, track, area, width: even(area.w), height: even(area.h) };
   } catch (e) {
     input.dispose();
     throw e;
   }
 }
 
-/** Dessine l'échantillon décodé (rotation comprise) dans un canvas réutilisé. */
-function framePainter(width, height) {
+/** Dessine la zone gardée de l'image décodée (rotation comprise) dans un canvas réutilisé. */
+function framePainter(area, width, height) {
   const canvas = new OffscreenCanvas(width, height);
   const ctx = canvas.getContext('2d');
   ctx.imageSmoothingQuality = 'high';
   return (sample) => {
     ctx.clearRect(0, 0, width, height);
-    sample.draw(ctx, 0, 0, width, height);
+    sample.draw(ctx, area.x, area.y, area.w, area.h, 0, 0, width, height);
     return canvas;
   };
 }
 
+async function frameRate(track) {
+  const { averagePacketRate: rate } = await track.computePacketStats(200);
+  const near = USUAL_RATES.reduce((a, b) => (Math.abs(b - rate) < Math.abs(a - rate) ? b : a));
+  return Math.abs(near - rate) / near < 0.03 ? near : Math.max(1, Math.round(rate) || 25);
+}
+
+/** Alimente la timeline : cadence, puis vignettes, puis forme d'onde, au fil de la lecture. */
+export async function readTimeline({ file, duration, count, height, signal, onRate, onThumb, onPeaks }) {
+  const { input, track } = await open(file);
+  try {
+    onRate(await frameRate(track));
+    const first = await track.getFirstTimestamp();
+    const times = Array.from({ length: count }, (_, i) => Math.max(first, ((i + 0.5) / count) * duration));
+    let i = 0;
+    for await (const shot of new CanvasSink(track, { height }).canvasesAtTimestamps(times)) {
+      if (signal.aborted) return;
+      if (shot) onThumb(times[i], shot.canvas);
+      i++;
+    }
+    const audio = await input.getPrimaryAudioTrack();
+    if (!audio || !(await audio.canDecode())) { onPeaks(null); return; }
+    const peaks = new Float32Array(1600);
+    let drawn = performance.now();
+    onPeaks(peaks);
+    for await (const { buffer, timestamp } of new AudioBufferSink(audio).buffers()) {
+      if (signal.aborted) return;
+      const data = buffer.getChannelData(0), stride = Math.max(1, data.length >> 7);
+      for (let s = 0; s < data.length; s += stride) {
+        const slot = Math.floor(((timestamp + s / buffer.sampleRate) / duration) * peaks.length);
+        if (slot >= 0 && slot < peaks.length) peaks[slot] = Math.max(peaks[slot], Math.abs(data[s]));
+      }
+      if (performance.now() - drawn > 250) { onPeaks(peaks); drawn = performance.now(); }
+    }
+    onPeaks(peaks);
+  } finally {
+    input.dispose();
+  }
+}
+
 /**
  * WebM VP9 avec couche alpha, son conservé.
- * range : { start, end } en secondes ; scale : facteur de réduction de l'image (1 = taille d'origine).
+ * range : { start, end } en secondes ; crop : { x, y, w, h } ou null ; scale : réduction (1 = taille d'origine).
  * @param {(frame: OffscreenCanvas) => Promise<HTMLCanvasElement>} renderFrame
  */
-export async function exportWebM({ file, range, scale, renderFrame, onProgress, signal }) {
-  const { input, track, width, height } = await open(file, scale);
+export async function exportWebM({ file, range, scale, crop, renderFrame, onProgress, signal }) {
+  const { input, track, area, width, height } = await open(file, { scale, crop });
   try {
     const quality = new Quality('very-high');
     let codec = null;
@@ -60,7 +100,7 @@ export async function exportWebM({ file, range, scale, renderFrame, onProgress, 
     if (!codec) throw new UserError('Ce navigateur ne sait pas encoder de WebM transparent. Choisissez la séquence PNG, ou utilisez Chrome ou Edge.');
 
     const output = new Output({ format: new WebMOutputFormat(), target: new BufferTarget() });
-    const paint = framePainter(width, height);
+    const paint = framePainter(area, width, height);
     const conversion = await Conversion.init({
       input, output, showWarnings: false, trim: range,
       video: (t) => (t.id === track.id
@@ -93,18 +133,16 @@ export async function exportWebM({ file, range, scale, renderFrame, onProgress, 
 }
 
 /** Séquence PNG à cadence constante, dans un ZIP : importable dans tous les logiciels de montage. */
-export async function exportPngSequence({ file, name, range, scale, renderFrame, onProgress, signal }) {
-  const { input, track, width, height } = await open(file, scale);
+export async function exportPngSequence({ file, name, range, scale, crop, renderFrame, onProgress, signal }) {
+  const { input, track, area, width, height } = await open(file, { scale, crop });
   try {
-    const { averagePacketRate } = await track.computePacketStats(200);
-    const near = USUAL_RATES.reduce((a, b) => (Math.abs(b - averagePacketRate) < Math.abs(a - averagePacketRate) ? b : a));
-    const fps = Math.abs(near - averagePacketRate) / near < 0.03 ? near : Math.max(1, Math.round(averagePacketRate));
+    const fps = await frameRate(track);
     const start = Math.max(range.start, await track.getFirstTimestamp());
     const end = Math.min(range.end, await track.computeDuration());
     const count = Math.max(1, Math.round((end - start) * fps));
 
     const zip = new ZipBuilder();
-    const paint = framePainter(width, height);
+    const paint = framePainter(area, width, height);
     const folder = `${name}_${fps}ips`;
     const times = Array.from({ length: count }, (_, i) => start + (i + 0.01) / fps);
     let i = 0;

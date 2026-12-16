@@ -1,5 +1,7 @@
 import { Compositor, detectScreen } from './compositor.js';
 import { Segmenter, steady } from './segmenter.js';
+import { Timeline, timecode } from './timeline.js';
+import { CropBox } from './crop.js';
 
 const $ = (id) => document.getElementById(id);
 const main = $('main'), panel = $('panel'), canvas = $('canvas'), scroller = $('scroller');
@@ -14,14 +16,14 @@ const SLIDERS = {
   chroma: [
     ['tolerance', 'Tolérance', 0, 100, 1, 'Augmentez si du fond reste visible'],
     ['softness', 'Douceur', 0, 100, 1, 'Conserve cheveux et transparences'],
-    ['spill', 'Retirer les reflets du fond', 0, 100, 1, 'Enlève la teinte verte sur le sujet'],
+    ['spill', 'Retirer les reflets', 0, 100, 1, 'Enlève la teinte verte sur le sujet'],
   ],
   ai: [
     ['threshold', 'Seuil', 0, 100, 1, 'Plus haut : garde moins de choses'],
-    ['hardness', 'Netteté du masque', 0, 100, 1, 'Plus haut : bords plus francs'],
+    ['hardness', 'Netteté', 0, 100, 1, 'Plus haut : bords plus francs'],
   ],
   edge: [
-    ['grow', 'Rétrécir ou élargir', -10, 10, 0.5, 'En pixels'],
+    ['grow', 'Épaisseur', -10, 10, 0.5, 'En pixels : négatif pour rétrécir, positif pour élargir'],
     ['feather', 'Adoucir', 0, 20, 0.5, 'En pixels'],
   ],
 };
@@ -49,12 +51,16 @@ const FORMATS = {
 const settings = { ...DEFAULTS, mode: 'chroma', model: 'fast' };
 const segmenter = new Segmenter();
 let compositor = null;
-let media = null;      // { kind, file, name, width, height, bitmap?, video?, url? }
+// { kind, file, name, full: { w, h }, crop: { x, y, w, h } | null, width, height (zone gardée),
+//   bitmap? (recadré), whole? (bitmap entier), video?, url?, cut?, fps? }
+let media = null;
 let view = 'result';
 let detectedKey = null;
 let exporting = null;  // AbortController pendant un export
 let picking = false;
 let realSize = false;
+let cropping = false;
+let reading = null;    // AbortController de la lecture des vignettes et du son
 
 /* ---------- Messages ---------- */
 
@@ -86,45 +92,52 @@ function render() {
   requestAnimationFrame(() => {
     renderQueued = false;
     // La pipette se fait sur l'original, sinon la couleur à prélever est déjà invisible.
-    if (media && !exporting) compositor.render(settings, picking ? 'original' : view);
+    if (media && !exporting) compositor.render(settings, picking || cropping ? 'original' : view);
   });
 }
 
 function layout() {
   if (!media) return;
-  const dpr = devicePixelRatio || 1;
-  let k = 1 / dpr;
+  const { width, height } = cropping ? { width: media.full.w, height: media.full.h } : media;
+  let k = 1 / (devicePixelRatio || 1);
   if (!realSize) {
-    const box = scroller.parentElement.getBoundingClientRect();
-    const used = [...scroller.parentElement.children]
-      .filter((el) => el.matches('.bar, .transport:not([hidden])'))
-      .reduce((t, el) => t + el.offsetHeight, 0);
-    k = Math.min((box.width - 32) / media.width, (box.height - used - 16) / media.height, 1);
+    const box = document.querySelector('.screen');
+    k = Math.min((box.clientWidth - 24) / width, (box.clientHeight - 24) / height, 1);
   }
-  canvas.style.width = `${Math.max(1, media.width * k)}px`;
-  canvas.style.height = `${Math.max(1, media.height * k)}px`;
+  canvas.style.width = `${Math.max(1, width * k)}px`;
+  canvas.style.height = `${Math.max(1, height * k)}px`;
   scroller.classList.toggle('real', realSize);
 }
-new ResizeObserver(layout).observe(scroller.parentElement);
+new ResizeObserver(layout).observe(document.querySelector('.screen'));
+
+/** L'image courante, réduite à la zone gardée. */
+function source() {
+  if (media.bitmap) return media.bitmap;
+  if (!media.crop) return media.video;
+  const { x, y, w, h } = media.crop;
+  if (media.cropped?.width !== w || media.cropped?.height !== h) media.cropped = new OffscreenCanvas(w, h);
+  media.cropped.getContext('2d').drawImage(media.video, x, y, w, h, 0, 0, w, h);
+  return media.cropped;
+}
 
 /* ---------- Traitement IA ---------- */
 
 let aiBusy = false, aiDirty = false;
 
 async function refreshAI() {
-  if (!media || settings.mode !== 'ai' || exporting) return;
+  if (!media || settings.mode !== 'ai' || exporting || cropping) return;
   if (aiBusy) { aiDirty = true; return; }
   aiBusy = true;
-  const target = media, model = settings.model;
+  const target = media, { crop } = media, model = settings.model;
   let frame = null;
   try {
     const playing = target.video && !target.video.paused;
     if (!playing) setStatus('Détourage en cours…');
     // On fige l'image analysée pour que le masque tombe toujours sur la bonne image.
-    frame = target.bitmap ?? await createImageBitmap(target.video);
-    const matte = await segmenter.run(frame, target.width, target.height, model, !!target.video);
-    if (media === target && settings.mode === 'ai' && settings.model === model && !exporting) {
-      compositor.setSource(frame, target.width, target.height);
+    frame = target.bitmap ?? await createImageBitmap(source());
+    const matte = await segmenter.run(frame, frame.width, frame.height, model, !!target.video);
+    if (media === target && settings.mode === 'ai' && settings.model === model && media.crop === crop && !exporting && !cropping) {
+      compositor.setSource(frame, frame.width, frame.height);
       compositor.setMatte(matte);
       render();
     }
@@ -140,7 +153,7 @@ async function refreshAI() {
       showError('Le détourage automatique n’a pas fonctionné. Vérifiez votre connexion, ou choisissez un modèle plus léger. Détail : ' + e.message);
     }
   } finally {
-    if (frame && frame !== target.bitmap) frame.close();
+    if (frame && target.video) frame.close();
     aiBusy = false;
     const again = aiDirty || media !== target;
     aiDirty = false;
@@ -151,9 +164,15 @@ async function refreshAI() {
 /** À appeler dès que l'image source ou la méthode change. */
 function refresh() {
   if (!media || exporting) return;
+  if (cropping) {
+    setStatus(null);
+    compositor.setSource(media.whole ?? media.video, media.full.w, media.full.h);
+    render();
+    return;
+  }
   if (settings.mode === 'ai') { refreshAI(); return; }
   setStatus(null);
-  compositor.setSource(media.bitmap ?? media.video, media.width, media.height);
+  compositor.setSource(source(), media.width, media.height);
   render();
 }
 
@@ -176,7 +195,7 @@ async function readImage(file) {
     bitmap.close();
     bitmap = small;
   }
-  return { kind: 'image', bitmap, width: bitmap.width, height: bitmap.height, reduced: k < 1 };
+  return { kind: 'image', bitmap, whole: bitmap, width: bitmap.width, height: bitmap.height, reduced: k < 1 };
 }
 
 async function readVideo(file) {
@@ -233,7 +252,12 @@ async function openFile(file) {
 
   if (media?.video) { media.video.pause(); media.video.removeAttribute('src'); URL.revokeObjectURL(media.url); }
   // L'IA lit peut-être encore l'ancien bitmap : on le laisse au ramasse-miettes.
-  media = { ...next, file, name: (file.name || 'image').replace(/\.[^.]+$/, '') || 'image' };
+  if (cropping) closeCrop();
+  media = {
+    ...next, file, name: (file.name || 'image').replace(/\.[^.]+$/, '') || 'image',
+    full: { w: next.width, h: next.height }, crop: null, fps: 25,
+  };
+  $('filename').textContent = file.name || 'Image collée';
 
   const screen = detectScreen(media.bitmap ?? media.video, media.width, media.height);
   detectedKey = screen?.key ?? null;
@@ -247,18 +271,14 @@ async function openFile(file) {
     + (media.reduced ? ` Image réduite à ${media.width} × ${media.height} px pour tenir en mémoire.` : '');
 
   $('format').replaceChildren(...FORMATS[media.kind].map(([v, label]) => new Option(label, v)));
-  $('scale').hidden = media.kind !== 'video';
-  const short = Math.min(media.width, media.height);
-  $('scale').replaceChildren(
-    new Option(`Définition d’origine (${media.width} × ${media.height})`, 1),
-    ...[1080, 720, 480].filter((s) => s < short).map((s) => new Option(`${s}p, plus léger`, s / short)),
-  );
+  $('scale-row').hidden = media.kind !== 'video';
   main.dataset.kind = media.kind;
   updateFormatNote();
-  $('transport').hidden = media.kind !== 'video';
-  if (media.kind === 'image') $('export').textContent = 'Télécharger';
+  $('transport').hidden = $('timeline').hidden = media.kind !== 'video';
+  if (!media.video) reading?.abort();
   $('change').hidden = false;
   main.dataset.state = 'ready';
+  goTo('cut');
   setPicking(false);
   view = 'result';
   setRadio('view', view);
@@ -267,7 +287,7 @@ async function openFile(file) {
   compositor.setMatte(null);
   compositor.setSource(media.bitmap ?? media.video, media.width, media.height);
   syncControls();
-  layout();
+  syncSize();
   if (media.video) bindVideo(media.video);
   refresh();
   // Pendant le premier calcul IA, on montre l'original plutôt qu'une zone vide.
@@ -276,84 +296,128 @@ async function openFile(file) {
 
 /* ---------- Vidéo : lecture ---------- */
 
-const clock = (t) => {
-  const tenths = Math.round(t * 10);
-  return `${Math.floor(tenths / 600)}:${String(Math.floor(tenths / 10) % 60).padStart(2, '0')},${tenths % 10}`;
-};
-const seconds = (t) => (t < 60 ? `${t.toFixed(1).replace('.', ',')} s` : clock(t));
-const MIN_CUT = 0.1;
+const seconds = (t) => (t < 60
+  ? `${t.toFixed(1).replace('.', ',')} s`
+  : `${Math.floor(Math.round(t) / 60)} min ${String(Math.round(t) % 60).padStart(2, '0')} s`);
 
-function updateTime() {
-  const v = media?.video;
-  if (!v) return;
-  $('seek').value = v.currentTime;
-  $('time').textContent = `${clock(v.currentTime)} / ${clock(v.duration)}`;
+const timeline = new Timeline($('timeline'), { onSeek: seek, onCut: moveEdge });
+
+function seek(t) {
+  const { video } = media;
+  if (!video || exporting) return;
+  video.currentTime = Math.min(Math.max(0, t), video.duration);
+  updateTime(video.currentTime);
+}
+
+/** Déplace une coupe et montre l'image correspondante. */
+function moveEdge(edge, t) {
+  if (exporting) return;
+  media.video.pause();
+  setCut({ [edge]: t }, edge);
+  seek(edge === 'end' ? Math.max(media.cut.start, media.cut.end - 0.5 / media.fps) : media.cut.start);
+}
+
+/** Avance d'une image ; on vise le milieu de l'image pour ne pas retomber sur la voisine. */
+function step(by) {
+  media.video.pause();
+  seek((Math.floor(media.video.currentTime * media.fps + 0.01) + by + 0.5) / media.fps);
+}
+
+function updateTime(t = media?.video?.currentTime) {
+  if (!media?.video) return;
+  $('time').textContent = timecode(Math.floor(t * media.fps + 0.01) / media.fps, media.fps);
+  timeline.update({ time: t });
 }
 
 /** Change le passage à garder ; les valeurs absentes ne bougent pas. */
 function setCut({ start = media.cut.start, end = media.cut.end }, moved) {
-  const { duration } = media.video;
-  const gap = Math.min(MIN_CUT, duration);
-  if (moved === 'start') start = Math.min(start, end - gap);
-  else end = Math.max(end, start + gap);
-  start = Math.max(0, start);
-  end = Math.min(duration, end);
-  // Les curseurs avancent par centièmes : les extrémités doivent rester exactes.
-  if (duration - end < 0.02) end = duration;
-  media.cut = { start, end: Math.max(end, Math.min(duration, start + gap)) };
+  const { video: { duration }, fps } = media;
+  const gap = Math.min(2 / fps, duration), snap = (t) => Math.round(t * fps) / fps;
+  start = Math.max(0, snap(start));
+  end = duration - end < 0.5 / fps ? duration : snap(end);
+  if (moved === 'start') start = Math.max(0, Math.min(start, end - gap));
+  else end = Math.min(duration, Math.max(end, start + gap));
+  media.cut = { start, end };
   syncCut();
 }
 
 function syncCut() {
-  const { cut: { start, end }, video: { duration } } = media;
-  for (const id of ['seek', 'cut-start', 'cut-end']) $(id).max = duration;
-  $('cut-start').value = start;
-  $('cut-end').value = end;
-  $('cut').style.setProperty('--from', start / duration);
-  $('cut').style.setProperty('--to', end / duration);
+  const { cut: { start, end }, video: { duration }, fps } = media;
+  timeline.update({ start, end });
   const whole = start === 0 && end === duration;
-  $('cut-text').textContent = whole ? 'Choisissez le passage à garder' : `De ${clock(start)} à ${clock(end)}`;
+  $('cut-text').textContent = whole
+    ? 'Faites glisser les bords du clip pour choisir le passage'
+    : `${timecode(start, fps)} à ${timecode(end, fps)}`;
   $('cut-all').hidden = whole;
-  $('export').textContent = `Télécharger ${seconds(end - start)} de vidéo`;
+  $('total').textContent = timecode(end - start, fps);
+  syncSummary();
 }
 
 function bindVideo(video) {
+  const current = media;
   const onFrame = () => {
-    if (media?.video !== video) return;
-    updateTime();
+    if (media !== current) return;
     const { start, end } = media.cut;
-    if (!video.paused && !video.seeking && end < video.duration && video.currentTime >= end - 0.02) video.currentTime = start;
-    else if (!video.paused && settings.mode === 'chroma') refresh();
+    if (!video.paused) {
+      updateTime();
+      if (!video.seeking && end < video.duration && video.currentTime >= end - 0.02) video.currentTime = start;
+      else if (settings.mode === 'chroma') refresh();
+    }
     schedule();
   };
   const schedule = () => (video.requestVideoFrameCallback ? video.requestVideoFrameCallback(onFrame) : requestAnimationFrame(onFrame));
   schedule();
-  video.onseeked = () => { if (media?.video === video) { updateTime(); refresh(); } };
-  video.onplay = () => { $('play').textContent = 'Pause'; refresh(); };
-  video.onpause = () => { $('play').textContent = 'Lire'; if (media?.video === video) refresh(); };
-  $('play').textContent = 'Lire';
+  const playing = (on) => {
+    $('play').toggleAttribute('data-playing', on);
+    $('play').setAttribute('aria-label', on ? 'Pause' : 'Lire');
+  };
+  video.onseeked = () => { if (media === current) { if (!video.paused) updateTime(); refresh(); } };
+  video.onplay = () => { if (media === current) { playing(true); refresh(); } };
+  video.onpause = () => { if (media === current) { playing(false); refresh(); } };
+  playing(false);
   $('sound').setAttribute('aria-pressed', 'false');
+  timeline.load({ duration: video.duration, fps: media.fps, time: 0, ...media.cut, aspect: media.width / media.height });
   syncCut();
   updateTime();
+
+  reading?.abort();
+  const { signal } = reading = new AbortController();
+  // Après la mise en page, pour connaître la largeur de la piste.
+  requestAnimationFrame(async () => {
+    try {
+      const { readTimeline } = await import('./video.js');
+      await readTimeline({
+        file: current.file, duration: video.duration, count: timeline.thumbCount, height: 116, signal,
+        onRate(fps) { if (signal.aborted) return; current.fps = fps; timeline.update({ fps }); syncCut(); updateTime(); },
+        onThumb(t, shot) { if (!signal.aborted) timeline.addThumb(t, shot); },
+        onPeaks(peaks) { if (!signal.aborted) timeline.setPeaks(peaks); },
+      });
+    } catch (e) {
+      // La timeline reste utilisable sans vignettes ; l'export expliquera le problème s'il persiste.
+      console.warn('Timeline incomplète', e);
+      if (!signal.aborted) timeline.setPeaks(null);
+    }
+  });
 }
 
-$('play').onclick = () => {
+function togglePlay() {
   const v = media?.video;
-  if (!v || exporting) return;
+  if (!v || exporting || cropping) return;
   if (!v.paused) { v.pause(); return; }
   if (v.currentTime < media.cut.start - 0.05 || v.currentTime >= media.cut.end - 0.05) v.currentTime = media.cut.start;
   v.play().catch((e) => showError(e.message));
-};
-$('seek').oninput = (e) => { media.video.currentTime = +e.target.value; };
-for (const edge of ['start', 'end']) {
-  // Faire glisser une borne montre l'image correspondante.
-  $(`cut-${edge}`).oninput = (e) => {
-    media.video.pause();
-    setCut({ [edge]: +e.target.value }, edge);
-    media.video.currentTime = edge === 'end' ? Math.max(0, media.cut.end - 0.04) : media.cut.start;
-  };
-  $(`${edge}-here`).onclick = () => setCut({ [edge]: media.video.currentTime }, edge);
 }
+const moveTo = (t) => { media.video.pause(); seek(t); };
+const goStart = () => moveTo(media.cut.start), goEnd = () => moveTo(media.cut.end - 0.5 / media.fps);
+const startHere = () => setCut({ start: Math.floor(media.video.currentTime * media.fps + 0.01) / media.fps }, 'start');
+const endHere = () => setCut({ end: (Math.floor(media.video.currentTime * media.fps + 0.01) + 1) / media.fps }, 'end');
+$('play').onclick = togglePlay;
+$('prev').onclick = () => step(-1);
+$('next').onclick = () => step(1);
+$('go-start').onclick = goStart;
+$('go-end').onclick = goEnd;
+$('start-here').onclick = startHere;
+$('end-here').onclick = endHere;
 $('cut-all').onclick = () => setCut({ start: 0, end: media.video.duration });
 $('sound').onclick = () => {
   const v = media?.video;
@@ -362,20 +426,156 @@ $('sound').onclick = () => {
   $('sound').setAttribute('aria-pressed', String(!v.muted));
 };
 
+addEventListener('keydown', (e) => {
+  if (!media || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (cropping && (e.key === 'Enter' || e.key === 'Escape')) {
+    if (e.target.closest('button, select')) return;
+    e.preventDefault();
+    if (e.key === 'Enter') applyCrop(); else cancelCrop();
+    return;
+  }
+  if (e.key === 'Escape' && picking) { setPicking(false); return; }
+  if (!media.video || exporting || e.target.closest('input[type="number"], select')) return;
+  const act = {
+    ' ': togglePlay, i: startHere, o: endHere, ArrowLeft: () => step(-1), ArrowRight: () => step(1), Home: goStart, End: goEnd,
+  }[e.key.length === 1 ? e.key.toLowerCase() : e.key];
+  // Un champ ou un bouton atteint au clavier garde ses propres touches.
+  if (!act || (!/^[io]$/i.test(e.key) && e.target.closest('input, button, summary'))) return;
+  e.preventDefault();
+  act();
+});
+// Après un clic à la souris, on rend le clavier à la timeline.
+addEventListener('click', (e) => {
+  if (e.detail > 0) e.target.closest('button, summary, input[type="radio"], input[type="range"], input[type="checkbox"]')?.blur();
+});
+
+/* ---------- Recadrage ---------- */
+
+const size = (w, h) => `${Math.round(w)} × ${Math.round(h)}`;
+const cropBox = new CropBox($('crop'), (r) => { if (cropping) $('dims').textContent = `${size(r.w, r.h)} px`; });
+
+/** Répercute la taille de la zone gardée sur l'affichage et les choix d'export. */
+function syncSize() {
+  const { width, height } = media, short = Math.min(width, height);
+  $('dims').textContent = `${size(width, height)} px`;
+  $('scale').replaceChildren(
+    new Option(`D’origine (${size(width, height)})`, 1),
+    ...[1080, 720, 480].filter((s) => s < short).map((s) => new Option(`${s}p, plus léger`, s / short)),
+  );
+  $('crop-open').textContent = media.crop ? 'Modifier le recadrage' : 'Recadrer l’image';
+  $('crop-clear').hidden = !media.crop;
+  layout();
+  syncSummary();
+}
+
+function openCrop() {
+  if (!media || exporting) return;
+  goTo('cut');
+  media.video?.pause();
+  setPicking(false);
+  cropping = true;
+  $('crop-toggle').setAttribute('aria-pressed', 'true');
+  $('crop-toggle').textContent = 'Appliquer';
+  if (aiBusy) segmenter.cancel();
+  $('crop').hidden = $('crop-tools').hidden = false;
+  $('crop-open').hidden = $('crop-clear').hidden = true;
+  const { w, h } = media.full;
+  $('ratio').value = media.ratio ?? '';
+  cropBox.open(w, h, media.crop ?? { x: 0, y: 0, w, h }, ratioOf($('ratio').value));
+  layout();
+  refresh();
+  const section = $('crop-tools').closest('details');
+  section.open = true;
+  // Sur téléphone, l'inspecteur est sous l'image : on ne quitte pas le cadre des yeux.
+  if (panel.scrollHeight > panel.clientHeight) section.scrollIntoView({ block: 'nearest' });
+  $('crop').querySelector('.crop-frame').focus({ preventScroll: true });
+}
+
+function ratioOf(value) {
+  if (!value) return null;
+  if (value === 'original') return media.full.w / media.full.h;
+  const [a, b] = value.split(':');
+  return a / b;
+}
+
+function closeCrop() {
+  cropping = false;
+  $('crop-toggle').setAttribute('aria-pressed', 'false');
+  $('crop-toggle').textContent = 'Recadrer';
+  $('crop').hidden = $('crop-tools').hidden = true;
+  $('crop-open').hidden = false;
+}
+
+async function setCrop(rect) {
+  const target = media, { w, h } = media.full;
+  const crop = rect && (rect.w < w || rect.h < h) ? rect : null;
+  if (media.whole) {
+    const bitmap = crop
+      ? await createImageBitmap(media.whole, crop.x, crop.y, crop.w, crop.h, { premultiplyAlpha: 'none' })
+      : media.whole;
+    if (media !== target) return;
+    media.bitmap = bitmap;
+  }
+  media.crop = crop;
+  media.width = crop?.w ?? w;
+  media.height = crop?.h ?? h;
+  closeCrop();
+  showKept();
+}
+
+/** Affiche la zone gardée ; en attendant le nouveau masque, on la montre telle quelle. */
+function showKept() {
+  compositor.setMatte(null);
+  compositor.setSource(source(), media.width, media.height);
+  syncSize();
+  render();
+  refresh();
+}
+
+const applyCrop = () => {
+  media.ratio = $('ratio').value;
+  return setCrop(cropBox.result(media.kind === 'video'));
+};
+const cancelCrop = () => { closeCrop(); showKept(); };
+$('crop-open').onclick = openCrop;
+$('crop-toggle').onclick = () => (cropping ? applyCrop() : openCrop());
+$('crop-apply').onclick = applyCrop;
+$('crop-cancel').onclick = cancelCrop;
+$('crop-clear').onclick = () => { media.ratio = ''; setCrop(null); };
+$('ratio').onchange = (e) => cropBox.setRatio(ratioOf(e.target.value));
+
+/* ---------- Pages ---------- */
+
+function goTo(page) {
+  if (page === 'export' && cropping) applyCrop();
+  if (page === 'export' && picking) setPicking(false);
+  main.dataset.page = page;
+  for (const b of document.querySelectorAll('[data-go]')) {
+    if (b.dataset.go === page) b.setAttribute('aria-current', 'page');
+    else b.removeAttribute('aria-current');
+  }
+}
+document.querySelectorAll('[data-go]').forEach((b) => { b.onclick = () => goTo(b.dataset.go); });
+
 /* ---------- Réglages ---------- */
 
 const hex = (rgb) => '#' + rgb.map((v) => Math.round(v).toString(16).padStart(2, '0')).join('');
-const format = (v) => String(v).replace('.', ',').replace('-', '−');
 
 for (const [group, list] of Object.entries(SLIDERS)) {
   const host = document.querySelector(`[data-sliders="${group}"]`);
   for (const [name, label, min, max, step, hint] of list) {
-    const row = document.createElement('label');
-    row.title = hint;
-    row.innerHTML = `<span>${label}</span><output></output><input type="range" name="${name}" min="${min}" max="${max}" step="${step}">`;
-    const input = row.querySelector('input'), out = row.querySelector('output');
-    input.oninput = () => { settings[name] = +input.value; out.textContent = format(input.value); render(); };
-    input.sync = () => { input.value = settings[name]; out.textContent = format(settings[name]); };
+    const row = document.createElement('div');
+    row.title = `${hint}. Double-clic sur le nom pour rétablir.`;
+    const limits = `min="${min}" max="${max}" step="${step}"`;
+    row.innerHTML = `<label for="s-${name}">${label}</label><input id="s-${name}" type="range" name="${name}" ${limits}>`
+      + `<input type="number" aria-label="${label}, valeur" ${limits}>`;
+    const [range, number] = row.querySelectorAll('input');
+    const set = (v) => { settings[name] = v; range.value = v; render(); };
+    range.oninput = () => { set(+range.value); number.value = range.value; };
+    number.oninput = () => { if (number.value !== '' && number.checkValidity()) set(+number.value); };
+    number.onblur = () => row.sync();
+    row.sync = () => { range.value = number.value = settings[name]; };
+    row.querySelector('label').ondblclick = () => { set(defaultsFor(media, settings.model)[name]); row.sync(); };
     host.append(row);
   }
 }
@@ -386,7 +586,7 @@ function syncControls() {
   setRadio('model', settings.model);
   $('key').value = hex(settings.key);
   $('clean').checked = settings.clean;
-  panel.querySelectorAll('.sliders input').forEach((i) => i.sync());
+  panel.querySelectorAll('.sliders > div').forEach((row) => row.sync());
 }
 
 function setPicking(on) {
@@ -428,12 +628,12 @@ $('zoom').onclick = () => {
 };
 
 canvas.onclick = (e) => {
-  if (!picking || !media) return;
+  if (!picking || !media || cropping) return;
   const box = canvas.getBoundingClientRect();
   const x = ((e.clientX - box.left) / box.width) * media.width;
   const y = ((e.clientY - box.top) / box.height) * media.height;
   const ctx = new OffscreenCanvas(7, 7).getContext('2d');
-  ctx.drawImage(media.bitmap ?? media.video, 3 - Math.floor(x), 3 - Math.floor(y));
+  ctx.drawImage(source(), 3 - Math.floor(x), 3 - Math.floor(y));
   const { data } = ctx.getImageData(0, 0, 7, 7);
   const sum = [0, 0, 0, 0];
   for (let i = 0; i < data.length; i += 4) {
@@ -445,7 +645,6 @@ canvas.onclick = (e) => {
   syncControls();
   setPicking(false);
 };
-addEventListener('keydown', (e) => { if (e.key === 'Escape' && picking) setPicking(false); });
 panel.onsubmit = (e) => e.preventDefault();
 
 /* ---------- Export ---------- */
@@ -455,6 +654,24 @@ function updateFormatNote() {
   $('format-note').textContent = f[2];
 }
 $('format').onchange = updateFormatNote;
+
+function syncSummary() {
+  const k = +$('scale').value || 1, even = (v) => (k < 1 ? Math.round((v * k) / 2) * 2 : v);
+  const rows = [['Image', `${size(even(media.width), even(media.height))} px`]];
+  if (media.video) {
+    const length = media.cut.end - media.cut.start;
+    rows.unshift(['Durée', seconds(length)]);
+    rows.push(['Images', `${Math.round(length * media.fps)} à ${String(media.fps).replace('.', ',')} i/s`]);
+    $('export').textContent = `Télécharger ${seconds(length)} de vidéo`;
+  } else $('export').textContent = 'Télécharger l’image';
+  $('summary').replaceChildren(...rows.flatMap((row) => row.map((text, i) => {
+    const el = document.createElement(i ? 'dd' : 'dt');
+    el.textContent = text;
+    return el;
+  })));
+}
+$('scale').onchange = syncSummary;
+
 
 function save(blob, name) {
   const a = document.createElement('a');
@@ -474,7 +691,7 @@ async function exportImage(type) {
 }
 
 async function exportVideo(type) {
-  const { file, name, video, cut } = media;
+  const { file, name, video, cut, crop } = media;
   const scale = +$('scale').value;
   exporting = new AbortController();
   const { signal } = exporting;
@@ -484,7 +701,7 @@ async function exportVideo(type) {
   $('controls').disabled = true;
   $('export-controls').hidden = true;
   $('exporting').hidden = false;
-  $('transport').inert = $('change').inert = true;
+  $('transport').inert = $('timeline').inert = $('change').inert = $('crop-toggle').inert = true;
   const progress = (p) => {
     $('export-bar').value = p;
     const elapsed = (performance.now() - started) / 1000;
@@ -510,7 +727,7 @@ async function exportVideo(type) {
 
   try {
     const { exportWebM, exportPngSequence } = await import('./video.js');
-    const options = { file, name, range: cut, scale, renderFrame, onProgress: progress, signal };
+    const options = { file, name, range: cut, scale, crop, renderFrame, onProgress: progress, signal };
     if (type === 'webm') {
       const { blob, lostAudio } = await exportWebM(options);
       save(blob, `${name}-sans-fond.webm`);
@@ -525,7 +742,7 @@ async function exportVideo(type) {
     $('controls').disabled = false;
     $('export-controls').hidden = false;
     $('exporting').hidden = true;
-    $('transport').inert = $('change').inert = false;
+    $('transport').inert = $('timeline').inert = $('change').inert = $('crop-toggle').inert = false;
     refresh();
   }
 }
@@ -566,8 +783,8 @@ addEventListener('drop', (e) => { e.preventDefault(); depth = 0; dragging(false)
 (async () => {
   const adapter = await navigator.gpu?.requestAdapter().catch(() => null);
   const half = adapter?.features.has('shader-f16');
-  $('size-precise').textContent = `Modèle de ${half ? 123 : 192} Mo, téléchargé une seule fois.`
+  $('size-precise').textContent = `Modèle de ${half ? 123 : 192} Mo à charger une fois.`
     + (adapter ? '' : ' Très lent sur ce navigateur, sans accélération graphique.');
-  $('size-live').textContent = 'Modèle de 0,5 Mo, téléchargé une seule fois.';
-  $('size-fast').textContent = `Modèle de ${adapter ? (half ? 13 : 26) : 7} Mo, téléchargé une seule fois.`;
+  $('size-live').textContent = 'Modèle de 0,5 Mo à charger une fois.';
+  $('size-fast').textContent = `Modèle de ${adapter ? (half ? 13 : 26) : 7} Mo à charger une fois.`;
 })();

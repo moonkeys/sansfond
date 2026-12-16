@@ -7,9 +7,20 @@ Tout se passe dans le navigateur : aucun fichier n'est envoyé sur un serveur.
 
 - **Fond vert ou bleu** : couleur reconnue automatiquement, pipette, tolérance, retrait des reflets. Aperçu en temps réel.
 - **Sans fond vert** : détourage par IA, avec trois modèles, du plus rapide au plus précis.
-- **Passage à garder** : début et fin réglables sur la vidéo ; seul ce passage est calculé et exporté.
+- **Passage à garder** : timeline avec vignettes, son et timecode ; seul le passage choisi est calculé et exporté.
+- **Recadrage** : cadre libre ou 16:9, 9:16, 1:1, 4:5, pour les photos et les vidéos.
 - **Export photo** : PNG ou WebP transparent.
 - **Export vidéo** : WebM VP9 transparent avec le son, ou séquence PNG dans un ZIP pour le montage. Définition réductible en 1080p, 720p ou 480p.
+
+## Raccourcis clavier
+
+| Touche | Action |
+|---|---|
+| Espace | Lire ou mettre en pause |
+| ← → | Image précédente, suivante |
+| I, O | Commencer, finir le passage ici |
+| Origine, Fin | Aller au début, à la fin du passage |
+| Entrée, Échap | Appliquer, annuler le recadrage |
 
 ## Mettre en ligne
 
@@ -56,6 +67,8 @@ Sur un PC portable à deux cartes graphiques, Chrome utilise souvent la moins pu
 | Fichier | Rôle |
 |---|---|
 | `js/app.js` | Interface et état |
+| `js/timeline.js` | Règle, vignettes, forme d'onde, coupes |
+| `js/crop.js` | Cadre de recadrage |
 | `js/compositor.js` | Incrustation, contours et couleurs (WebGL 2), détection du fond vert |
 | `js/segment.worker.js` | Modèles IA, dans un worker |
 | `js/segmenter.js` | Dialogue avec le worker, stabilisation entre images |

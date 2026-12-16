@@ -12,14 +12,14 @@
 <body>
   <header class="top">
     <h1>Sansfond</h1>
-    <p>Vos fichiers restent sur votre appareil.</p>
+    <p id="filename">Vos fichiers restent sur votre appareil.</p>
     <button id="change" class="plain" hidden>Ouvrir un autre fichier</button>
   </header>
 
   <input id="file" type="file" accept="image/*,video/*,.mkv,.mov" hidden>
 
-  <main id="main" data-state="empty">
-    <section class="stage" aria-label="Aperçu">
+  <main id="main" data-state="empty" data-page="cut">
+    <section class="stage" aria-label="Viewer">
       <div id="drop" class="drop">
         <h2>Enlevez le fond de vos photos et vidéos</h2>
         <p>Avec un fond vert, ou sans&nbsp;: le site reconnaît votre image et choisit la bonne méthode.</p>
@@ -40,82 +40,105 @@
             <label title="Blanc"><input type="radio" name="back" value="#ffffff" aria-label="Blanc"><span style="background:#fff"></span></label>
             <label title="Magenta"><input type="radio" name="back" value="#d6007a" aria-label="Magenta"><span style="background:#d6007a"></span></label>
           </div>
-          <button id="zoom" class="plain" aria-pressed="false">Taille réelle</button>
+          <output id="dims" class="dims"></output>
+          <button id="crop-toggle" class="plain" aria-pressed="false">Recadrer</button>
+          <button id="zoom" class="plain" aria-pressed="false" title="Afficher les pixels à leur taille réelle">Taille réelle</button>
         </div>
-        <div id="scroller" class="scroller checker" tabindex="0" aria-label="Image en cours">
-          <canvas id="canvas"></canvas>
+        <div class="screen">
+          <div id="scroller" class="scroller checker" tabindex="0" aria-label="Image en cours">
+            <div class="picture">
+              <canvas id="canvas"></canvas>
+              <div id="crop" class="crop" hidden>
+                <div class="crop-frame" tabindex="0" role="group" aria-label="Cadre de recadrage. Flèches pour déplacer, Alt et flèches pour redimensionner.">
+                  <i data-handle="n"></i><i data-handle="e"></i><i data-handle="s"></i><i data-handle="w"></i>
+                  <i data-handle="nw"></i><i data-handle="ne"></i><i data-handle="se"></i><i data-handle="sw"></i>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
         <div id="status" class="status" role="status" hidden>
           <span id="status-text"></span>
           <progress id="status-bar" max="1" hidden></progress>
         </div>
         <div id="transport" class="transport" hidden>
-          <div class="row">
-            <button id="play" class="plain">Lire</button>
-            <div class="tracks">
-              <input id="seek" type="range" min="0" step="0.01" value="0" aria-label="Position dans la vidéo">
-              <div id="cut" class="cut">
-                <input id="cut-start" type="range" min="0" step="0.01" aria-label="Début du passage">
-                <input id="cut-end" type="range" min="0" step="0.01" aria-label="Fin du passage">
-              </div>
-            </div>
-            <output id="time"></output>
-            <button id="sound" class="plain" aria-pressed="false">Son</button>
+          <output id="time" class="tc" aria-label="Position" aria-live="off"></output>
+          <div class="keys">
+            <button id="go-start" aria-label="Aller au début du passage" title="Début du passage (Origine)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3h2v10H3zM13 3v10L6 8z"/></svg></button>
+            <button id="prev" aria-label="Image précédente" title="Image précédente (←)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11 3v10L4 8z"/></svg></button>
+            <button id="play" aria-label="Lire" title="Lire ou mettre en pause (Espace)"><svg viewBox="0 0 16 16" aria-hidden="true" class="i-play"><path d="M4 2.5v11L13.5 8z"/></svg><svg viewBox="0 0 16 16" aria-hidden="true" class="i-pause"><path d="M4 3h3v10H4zM9 3h3v10H9z"/></svg></button>
+            <button id="next" aria-label="Image suivante" title="Image suivante (→)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3v10l7-5z"/></svg></button>
+            <button id="go-end" aria-label="Aller à la fin du passage" title="Fin du passage (Fin)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11 3h2v10h-2zM3 3v10l7-5z"/></svg></button>
+            <button id="sound" aria-pressed="false" aria-label="Son" title="Activer ou couper le son"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 6v4h3l4 3V3L5 6zM11 5.2v1.6a1.6 1.6 0 0 1 0 2.4v1.6a3.3 3.3 0 0 0 0-5.6z"/></svg></button>
           </div>
-          <div class="row">
-            <button id="start-here" class="plain">Commencer ici</button>
-            <button id="end-here" class="plain">Finir ici</button>
-            <output id="cut-text"></output>
-            <button id="cut-all" class="plain">Vidéo entière</button>
-          </div>
+          <output id="total" class="tc" aria-label="Durée du passage"></output>
         </div>
       </div>
     </section>
 
-    <form id="panel" class="panel" aria-label="Réglages">
-      <fieldset id="controls">
-        <section>
-          <h2>Méthode</h2>
+    <form id="panel" class="panel" aria-label="Inspecteur">
+      <fieldset id="controls" data-page="cut">
+        <details open>
+          <summary>Méthode</summary>
           <div class="seg wide" role="radiogroup" aria-label="Méthode">
             <label><input type="radio" name="mode" value="chroma"><span>Fond vert</span></label>
             <label><input type="radio" name="mode" value="ai"><span>Sans fond vert</span></label>
           </div>
           <p id="detected" class="note"></p>
-        </section>
+        </details>
 
-        <section data-mode="chroma">
-          <h2>Couleur à enlever</h2>
+        <details open data-mode="chroma">
+          <summary>Couleur à enlever</summary>
           <div class="key">
             <input id="key" type="color" value="#00b140" aria-label="Couleur à enlever">
             <button id="dropper" type="button" class="plain" aria-pressed="false">Prélever dans l’image</button>
           </div>
           <div class="sliders" data-sliders="chroma"></div>
-        </section>
+        </details>
 
-        <section data-mode="ai">
-          <h2>Sujet</h2>
+        <details open data-mode="ai">
+          <summary>Sujet</summary>
           <div class="choices">
-            <label data-video><input type="radio" name="model" value="live"><span><b>Personne, très rapide</b>Filmée d’assez près, face caméra ou en buste.<small id="size-live"></small></span></label>
-            <label><input type="radio" name="model" value="fast"><span><b>Personnes, plus fin</b>Cheveux et personnes en pied. Vitesse moyenne.<small id="size-fast"></small></span></label>
-            <label><input type="radio" name="model" value="precise"><span><b>Tout type de sujet</b>Objets, animaux, personnes. Le plus précis, le plus lent.<small id="size-precise"></small></span></label>
+            <label data-video><input type="radio" name="model" value="live"><span><b>Personne, très rapide</b>Filmée d’assez près, en buste. <small id="size-live"></small></span></label>
+            <label><input type="radio" name="model" value="fast"><span><b>Personnes, plus fin</b>Cheveux, personnes en pied. <small id="size-fast"></small></span></label>
+            <label><input type="radio" name="model" value="precise"><span><b>Tout type de sujet</b>Le plus précis, le plus lent. <small id="size-precise"></small></span></label>
           </div>
           <div class="sliders" data-sliders="ai"></div>
           <label class="check"><input id="clean" type="checkbox" checked> Nettoyer la couleur des contours</label>
-        </section>
+        </details>
 
-        <section>
-          <h2>Contour</h2>
+        <details open>
+          <summary>Recadrage</summary>
+          <button id="crop-open" type="button" class="plain">Recadrer l’image</button>
+          <div id="crop-tools" class="crop-tools" hidden>
+            <select id="ratio" aria-label="Format du cadre">
+              <option value="">Format libre</option>
+              <option value="original">Format d’origine</option>
+              <option value="16:9">16:9, paysage</option>
+              <option value="9:16">9:16, vertical</option>
+              <option value="1:1">1:1, carré</option>
+              <option value="4:5">4:5, portrait</option>
+            </select>
+            <button id="crop-apply" type="button" class="primary">Appliquer</button>
+            <button id="crop-cancel" type="button" class="plain">Annuler</button>
+          </div>
+          <button id="crop-clear" type="button" class="plain" hidden>Retirer le recadrage</button>
+        </details>
+
+        <details open>
+          <summary>Contour</summary>
           <div class="sliders" data-sliders="edge"></div>
           <button id="reset" type="button" class="plain">Rétablir les réglages</button>
-        </section>
+        </details>
       </fieldset>
 
-      <section class="export">
+      <div data-page="export" class="export">
         <h2>Exporter</h2>
         <fieldset id="export-controls">
-          <select id="format" aria-label="Format d’export"></select>
-          <select id="scale" aria-label="Définition de la vidéo exportée"></select>
+          <label>Format <select id="format"></select></label>
           <p id="format-note" class="note"></p>
+          <label id="scale-row">Définition <select id="scale"></select></label>
+          <dl id="summary"></dl>
           <button id="export" type="button" class="primary">Télécharger</button>
         </fieldset>
         <div id="exporting" hidden>
@@ -123,9 +146,37 @@
           <p id="export-text" class="note"></p>
           <button id="cancel" type="button" class="plain">Annuler l’export</button>
         </div>
-        <p id="message" class="message" role="alert" hidden></p>
-      </section>
+      </div>
+      <p id="message" class="message" role="alert" hidden></p>
     </form>
+
+    <section id="timeline" class="timeline" aria-label="Timeline" hidden>
+      <div class="tl-tools">
+        <button id="start-here" class="plain" title="Couper avant cette image (I)">Commencer ici <kbd>I</kbd></button>
+        <button id="end-here" class="plain" title="Couper après cette image (O)">Finir ici <kbd>O</kbd></button>
+        <output id="cut-text"></output>
+        <button id="cut-all" class="plain">Vidéo entière</button>
+      </div>
+      <div class="tl-body">
+        <div class="tl-names" aria-hidden="true"><span></span><span>V1</span><span>A1</span></div>
+        <div class="lane" data-tl="lane">
+          <canvas class="ruler" data-tl="ruler"></canvas>
+          <canvas class="clip video" data-tl="video"></canvas>
+          <div class="clip audio"><canvas data-tl="audio"></canvas><span class="silent">Pas de son</span></div>
+          <div class="cut-off" data-tl="before"></div>
+          <div class="cut-off after" data-tl="after"></div>
+          <div class="range" data-tl="range"></div>
+          <div class="edge start" data-tl="start" data-edge="start" role="slider" tabindex="0" aria-label="Début du passage"></div>
+          <div class="edge end" data-tl="end" data-edge="end" role="slider" tabindex="0" aria-label="Fin du passage"></div>
+          <div class="head" data-tl="head" role="slider" tabindex="0" aria-label="Tête de lecture"></div>
+        </div>
+      </div>
+    </section>
+
+    <nav class="pages" aria-label="Pages">
+      <button data-go="cut" aria-current="page"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2h5v1.5H3.5V7H2zM9 2h5v5h-1.5V3.5H9zM2 9h1.5v3.5H7V14H2zM12.5 9H14v5H9v-1.5h3.5zM8 4.5a1.8 1.8 0 1 1 0 3.6 1.8 1.8 0 0 1 0-3.6zM4.8 11.5C5 9.8 6.3 8.9 8 8.9s3 .9 3.2 2.6z"/></svg>Détourer</button>
+      <button data-go="export"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7 2h2v5h3l-4 4-4-4h3zM2 11h2v1.5h8V11h2v3H2z"/></svg>Exporter</button>
+    </nav>
   </main>
 </body>
 </html>
