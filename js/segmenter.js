@@ -36,17 +36,18 @@ export class Segmenter {
   }
 
   /** @returns {Promise<{data: Uint8Array, width: number, height: number}>} */
-  async run(source, w, h, model) {
+  async run(source, w, h, model, video = false) {
     if (!this.#worker) this.#start();
-    const k = Math.min(1, 1280 / Math.max(w, h));
+    // En vidéo, relire l'image depuis la carte graphique coûte plus cher que le petit modèle.
+    const k = Math.min(1, (!video ? 1280 : model === 'live' ? 512 : 1024) / Math.max(w, h));
     const bitmap = await createImageBitmap(source, {
-      resizeWidth: Math.max(1, Math.round(w * k)), resizeHeight: Math.max(1, Math.round(h * k)), resizeQuality: 'high',
+      resizeWidth: Math.max(1, Math.round(w * k)), resizeHeight: Math.max(1, Math.round(h * k)), resizeQuality: video ? 'medium' : 'high',
     });
     if (!this.#worker) this.#start();
     return new Promise((resolve, reject) => {
       const id = ++this.#id;
       this.#pending.set(id, { resolve, reject });
-      this.#worker.postMessage({ id, model, bitmap }, [bitmap]);
+      this.#worker.postMessage({ id, model, bitmap, video }, [bitmap]);
     });
   }
 }

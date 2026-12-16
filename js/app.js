@@ -26,7 +26,15 @@ const SLIDERS = {
   ],
 };
 // La compression vidéo mélange sujet et fond sur le pixel du bord : on le rogne par défaut.
-const defaultsFor = (m) => ({ ...DEFAULTS, grow: m.kind === 'video' ? -1 : 0, key: detectedKey ?? DEFAULTS.key });
+const defaultsFor = (m, model) => ({
+  ...DEFAULTS, ...EDGES[model], model, grow: m.kind === 'video' ? -1 : 0, key: detectedKey ?? DEFAULTS.key,
+});
+// Le petit modèle hésite davantage autour du sujet : un masque plus tranché évite le halo.
+const EDGES = {
+  live: { threshold: 58, hardness: 40 },
+  fast: { threshold: DEFAULTS.threshold, hardness: DEFAULTS.hardness },
+  precise: { threshold: DEFAULTS.threshold, hardness: DEFAULTS.hardness },
+};
 const FORMATS = {
   image: [
     ['png', 'PNG transparent', 'Sans perte, lu partout.'],
@@ -114,7 +122,7 @@ async function refreshAI() {
     if (!playing) setStatus('Détourage en cours…');
     // On fige l'image analysée pour que le masque tombe toujours sur la bonne image.
     frame = target.bitmap ?? await createImageBitmap(target.video);
-    const matte = await segmenter.run(frame, target.width, target.height, model);
+    const matte = await segmenter.run(frame, target.width, target.height, model, !!target.video);
     if (media === target && settings.mode === 'ai' && settings.model === model && !exporting) {
       compositor.setSource(frame, target.width, target.height);
       compositor.setMatte(matte);
@@ -129,7 +137,7 @@ async function refreshAI() {
       setStatus(null);
       aiDirty = false;
       target.video?.pause();
-      showError('Le détourage automatique n’a pas fonctionné. Vérifiez votre connexion, ou choisissez « Personnes seulement », plus léger. Détail : ' + e.message);
+      showError('Le détourage automatique n’a pas fonctionné. Vérifiez votre connexion, ou choisissez un modèle plus léger. Détail : ' + e.message);
     }
   } finally {
     if (frame && frame !== target.bitmap) frame.close();
@@ -186,11 +194,17 @@ async function readVideo(file) {
     });
     if (!video.videoWidth) throw new Error('Ce fichier ne contient pas d’image.');
     if (Math.max(video.videoWidth, video.videoHeight) > compositor.maxSize) throw new Error('Cette vidéo est trop grande pour votre carte graphique.');
+    // Les WebM enregistrés par un navigateur n'annoncent pas leur durée : aller à la fin la révèle.
+    if (!Number.isFinite(video.duration)) {
+      await new Promise((resolve) => { video.onseeked = resolve; video.currentTime = 1e7; });
+      await new Promise((resolve) => { video.onseeked = resolve; video.currentTime = 0; });
+      if (!Number.isFinite(video.duration)) throw new Error('La durée de cette vidéo est illisible. Convertissez-la en MP4 H.264.');
+    }
   } catch (e) {
     URL.revokeObjectURL(url);
     throw e;
   }
-  return { kind: 'video', video, url, width: video.videoWidth, height: video.videoHeight };
+  return { kind: 'video', video, url, cut: { start: 0, end: video.duration }, width: video.videoWidth, height: video.videoHeight };
 }
 
 let opening = 0;
@@ -223,18 +237,26 @@ async function openFile(file) {
 
   const screen = detectScreen(media.bitmap ?? media.video, media.width, media.height);
   detectedKey = screen?.key ?? null;
-  Object.assign(settings, defaultsFor(media), {
-    mode: screen ? 'chroma' : 'ai',
-    model: media.kind === 'image' && navigator.gpu ? 'precise' : 'fast',
-  });
+  const model = media.kind === 'video' ? 'live' : navigator.gpu ? 'precise' : 'fast';
+  // Inutile de finir de charger un modèle dont le nouveau fichier ne se servira pas.
+  if (aiBusy && (screen || model !== settings.model)) segmenter.cancel();
+  Object.assign(settings, defaultsFor(media, model), { mode: screen ? 'chroma' : 'ai' });
   $('detected').textContent = (screen
     ? `Fond ${screen.name} reconnu.`
     : 'Pas de fond vert reconnu : le sujet est repéré automatiquement.')
     + (media.reduced ? ` Image réduite à ${media.width} × ${media.height} px pour tenir en mémoire.` : '');
 
   $('format').replaceChildren(...FORMATS[media.kind].map(([v, label]) => new Option(label, v)));
+  $('scale').hidden = media.kind !== 'video';
+  const short = Math.min(media.width, media.height);
+  $('scale').replaceChildren(
+    new Option(`Définition d’origine (${media.width} × ${media.height})`, 1),
+    ...[1080, 720, 480].filter((s) => s < short).map((s) => new Option(`${s}p, plus léger`, s / short)),
+  );
+  main.dataset.kind = media.kind;
   updateFormatNote();
   $('transport').hidden = media.kind !== 'video';
+  if (media.kind === 'image') $('export').textContent = 'Télécharger';
   $('change').hidden = false;
   main.dataset.state = 'ready';
   setPicking(false);
@@ -254,20 +276,54 @@ async function openFile(file) {
 
 /* ---------- Vidéo : lecture ---------- */
 
-const clock = (t) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+const clock = (t) => {
+  const tenths = Math.round(t * 10);
+  return `${Math.floor(tenths / 600)}:${String(Math.floor(tenths / 10) % 60).padStart(2, '0')},${tenths % 10}`;
+};
+const seconds = (t) => (t < 60 ? `${t.toFixed(1).replace('.', ',')} s` : clock(t));
+const MIN_CUT = 0.1;
 
 function updateTime() {
   const v = media?.video;
   if (!v) return;
-  if (v.duration && Number.isFinite(v.duration)) $('seek').value = v.currentTime / v.duration;
-  $('time').textContent = `${clock(v.currentTime)} / ${clock(Number.isFinite(v.duration) ? v.duration : 0)}`;
+  $('seek').value = v.currentTime;
+  $('time').textContent = `${clock(v.currentTime)} / ${clock(v.duration)}`;
+}
+
+/** Change le passage à garder ; les valeurs absentes ne bougent pas. */
+function setCut({ start = media.cut.start, end = media.cut.end }, moved) {
+  const { duration } = media.video;
+  const gap = Math.min(MIN_CUT, duration);
+  if (moved === 'start') start = Math.min(start, end - gap);
+  else end = Math.max(end, start + gap);
+  start = Math.max(0, start);
+  end = Math.min(duration, end);
+  // Les curseurs avancent par centièmes : les extrémités doivent rester exactes.
+  if (duration - end < 0.02) end = duration;
+  media.cut = { start, end: Math.max(end, Math.min(duration, start + gap)) };
+  syncCut();
+}
+
+function syncCut() {
+  const { cut: { start, end }, video: { duration } } = media;
+  for (const id of ['seek', 'cut-start', 'cut-end']) $(id).max = duration;
+  $('cut-start').value = start;
+  $('cut-end').value = end;
+  $('cut').style.setProperty('--from', start / duration);
+  $('cut').style.setProperty('--to', end / duration);
+  const whole = start === 0 && end === duration;
+  $('cut-text').textContent = whole ? 'Choisissez le passage à garder' : `De ${clock(start)} à ${clock(end)}`;
+  $('cut-all').hidden = whole;
+  $('export').textContent = `Télécharger ${seconds(end - start)} de vidéo`;
 }
 
 function bindVideo(video) {
   const onFrame = () => {
     if (media?.video !== video) return;
     updateTime();
-    if (!video.paused && settings.mode === 'chroma') refresh();
+    const { start, end } = media.cut;
+    if (!video.paused && !video.seeking && end < video.duration && video.currentTime >= end - 0.02) video.currentTime = start;
+    else if (!video.paused && settings.mode === 'chroma') refresh();
     schedule();
   };
   const schedule = () => (video.requestVideoFrameCallback ? video.requestVideoFrameCallback(onFrame) : requestAnimationFrame(onFrame));
@@ -277,18 +333,28 @@ function bindVideo(video) {
   video.onpause = () => { $('play').textContent = 'Lire'; if (media?.video === video) refresh(); };
   $('play').textContent = 'Lire';
   $('sound').setAttribute('aria-pressed', 'false');
+  syncCut();
   updateTime();
 }
 
 $('play').onclick = () => {
   const v = media?.video;
   if (!v || exporting) return;
-  if (v.paused) v.play().catch((e) => showError(e.message)); else v.pause();
+  if (!v.paused) { v.pause(); return; }
+  if (v.currentTime < media.cut.start - 0.05 || v.currentTime >= media.cut.end - 0.05) v.currentTime = media.cut.start;
+  v.play().catch((e) => showError(e.message));
 };
-$('seek').oninput = (e) => {
-  const v = media?.video;
-  if (v && Number.isFinite(v.duration)) v.currentTime = e.target.value * v.duration;
-};
+$('seek').oninput = (e) => { media.video.currentTime = +e.target.value; };
+for (const edge of ['start', 'end']) {
+  // Faire glisser une borne montre l'image correspondante.
+  $(`cut-${edge}`).oninput = (e) => {
+    media.video.pause();
+    setCut({ [edge]: +e.target.value }, edge);
+    media.video.currentTime = edge === 'end' ? Math.max(0, media.cut.end - 0.04) : media.cut.start;
+  };
+  $(`${edge}-here`).onclick = () => setCut({ [edge]: media.video.currentTime }, edge);
+}
+$('cut-all').onclick = () => setCut({ start: 0, end: media.video.duration });
 $('sound').onclick = () => {
   const v = media?.video;
   if (!v) return;
@@ -332,7 +398,10 @@ function setPicking(on) {
 }
 
 radios('mode').forEach((r) => { r.onchange = () => { settings.mode = r.value; if (aiBusy) segmenter.cancel(); setPicking(false); showError(null); syncControls(); refresh(); }; });
-radios('model').forEach((r) => { r.onchange = () => { settings.model = r.value; if (aiBusy) segmenter.cancel(); showError(null); refresh(); }; });
+radios('model').forEach((r) => { r.onchange = () => {
+  // Les réglages de bord suivent le modèle, sauf si l'utilisateur les a déjà modifiés.
+  for (const [name, value] of Object.entries(EDGES[settings.model])) if (settings[name] === value) settings[name] = EDGES[r.value][name];
+  settings.model = r.value; syncControls(); if (aiBusy) segmenter.cancel(); showError(null); refresh(); }; });
 radios('view').forEach((r) => { r.onchange = () => { view = r.value; render(); }; });
 radios('back').forEach((r) => {
   r.onchange = () => {
@@ -348,7 +417,7 @@ $('key').oninput = (e) => {
 $('dropper').onclick = () => setPicking(!picking);
 $('reset').onclick = () => {
   const { mode, model } = settings;
-  Object.assign(settings, defaultsFor(media), { mode, model });
+  Object.assign(settings, defaultsFor(media, model), { mode });
   syncControls();
   render();
 };
@@ -405,7 +474,8 @@ async function exportImage(type) {
 }
 
 async function exportVideo(type) {
-  const { file, name, width, height, video } = media;
+  const { file, name, video, cut } = media;
+  const scale = +$('scale').value;
   exporting = new AbortController();
   const { signal } = exporting;
   video.pause();
@@ -425,22 +495,22 @@ async function exportVideo(type) {
   const started = performance.now();
   progress(0);
 
-  const frozen = { ...settings };
+  const frozen = { ...settings, grow: settings.grow * scale, feather: settings.feather * scale };
   let previous = null;
   const renderFrame = async (frame) => {
     signal.throwIfAborted();
     if (frozen.mode === 'ai') {
-      previous = steady(await segmenter.run(frame, width, height, frozen.model), previous);
+      previous = steady(await segmenter.run(frame, frame.width, frame.height, frozen.model, true), previous);
       compositor.setMatte(previous);
     }
-    compositor.setSource(frame, width, height);
+    compositor.setSource(frame, frame.width, frame.height);
     compositor.render(frozen, 'result');
     return canvas;
   };
 
   try {
     const { exportWebM, exportPngSequence } = await import('./video.js');
-    const options = { file, name, renderFrame, onProgress: progress, signal };
+    const options = { file, name, range: cut, scale, renderFrame, onProgress: progress, signal };
     if (type === 'webm') {
       const { blob, lostAudio } = await exportWebM(options);
       save(blob, `${name}-sans-fond.webm`);
@@ -498,5 +568,6 @@ addEventListener('drop', (e) => { e.preventDefault(); depth = 0; dragging(false)
   const half = adapter?.features.has('shader-f16');
   $('size-precise').textContent = `Modèle de ${half ? 123 : 192} Mo, téléchargé une seule fois.`
     + (adapter ? '' : ' Très lent sur ce navigateur, sans accélération graphique.');
-  $('size-fast').textContent = `Modèle de ${adapter ? 26 : 7} Mo, téléchargé une seule fois.`;
+  $('size-live').textContent = 'Modèle de 0,5 Mo, téléchargé une seule fois.';
+  $('size-fast').textContent = `Modèle de ${adapter ? (half ? 13 : 26) : 7} Mo, téléchargé une seule fois.`;
 })();

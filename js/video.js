@@ -11,7 +11,7 @@ export class UserError extends Error {}
 
 const abortError = () => new DOMException('Export annulé', 'AbortError');
 
-async function open(file) {
+async function open(file, scale) {
   if (!('VideoDecoder' in self)) {
     throw new UserError('Ce navigateur ne permet pas l’export vidéo. Utilisez une version récente de Chrome ou Edge.');
   }
@@ -23,7 +23,9 @@ async function open(file) {
     if (!(await track.canDecode())) {
       throw new UserError(`Ce navigateur ne sait pas décoder cette vidéo (codec ${await track.getCodec() ?? 'inconnu'}). Convertissez-la en MP4 H.264.`);
     }
-    return { input, track, width: await track.getDisplayWidth(), height: await track.getDisplayHeight() };
+    const even = (v) => Math.max(2, Math.round((v * scale) / 2) * 2);
+    const w = await track.getDisplayWidth(), h = await track.getDisplayHeight();
+    return { input, track, width: scale < 1 ? even(w) : w, height: scale < 1 ? even(h) : h };
   } catch (e) {
     input.dispose();
     throw e;
@@ -34,6 +36,7 @@ async function open(file) {
 function framePainter(width, height) {
   const canvas = new OffscreenCanvas(width, height);
   const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingQuality = 'high';
   return (sample) => {
     ctx.clearRect(0, 0, width, height);
     sample.draw(ctx, 0, 0, width, height);
@@ -43,10 +46,11 @@ function framePainter(width, height) {
 
 /**
  * WebM VP9 avec couche alpha, son conservé.
+ * range : { start, end } en secondes ; scale : facteur de réduction de l'image (1 = taille d'origine).
  * @param {(frame: OffscreenCanvas) => Promise<HTMLCanvasElement>} renderFrame
  */
-export async function exportWebM({ file, renderFrame, onProgress, signal }) {
-  const { input, track, width, height } = await open(file);
+export async function exportWebM({ file, range, scale, renderFrame, onProgress, signal }) {
+  const { input, track, width, height } = await open(file, scale);
   try {
     const quality = new Quality('very-high');
     let codec = null;
@@ -58,7 +62,7 @@ export async function exportWebM({ file, renderFrame, onProgress, signal }) {
     const output = new Output({ format: new WebMOutputFormat(), target: new BufferTarget() });
     const paint = framePainter(width, height);
     const conversion = await Conversion.init({
-      input, output, showWarnings: false,
+      input, output, showWarnings: false, trim: range,
       video: (t) => (t.id === track.id
         ? {
           codec, quality, alpha: 'keep', forceTranscode: true, allowRotationMetadata: false,
@@ -89,14 +93,14 @@ export async function exportWebM({ file, renderFrame, onProgress, signal }) {
 }
 
 /** Séquence PNG à cadence constante, dans un ZIP : importable dans tous les logiciels de montage. */
-export async function exportPngSequence({ file, name, renderFrame, onProgress, signal }) {
-  const { input, track, width, height } = await open(file);
+export async function exportPngSequence({ file, name, range, scale, renderFrame, onProgress, signal }) {
+  const { input, track, width, height } = await open(file, scale);
   try {
     const { averagePacketRate } = await track.computePacketStats(200);
     const near = USUAL_RATES.reduce((a, b) => (Math.abs(b - averagePacketRate) < Math.abs(a - averagePacketRate) ? b : a));
     const fps = Math.abs(near - averagePacketRate) / near < 0.03 ? near : Math.max(1, Math.round(averagePacketRate));
-    const start = await track.getFirstTimestamp();
-    const end = await track.computeDuration();
+    const start = Math.max(range.start, await track.getFirstTimestamp());
+    const end = Math.min(range.end, await track.computeDuration());
     const count = Math.max(1, Math.round((end - start) * fps));
 
     const zip = new ZipBuilder();

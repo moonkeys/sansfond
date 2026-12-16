@@ -6,9 +6,10 @@ Tout se passe dans le navigateur : aucun fichier n'est envoyé sur un serveur.
 ## Fonctions
 
 - **Fond vert ou bleu** : couleur reconnue automatiquement, pipette, tolérance, retrait des reflets. Aperçu en temps réel.
-- **Sans fond vert** : détourage par IA, pour tout type de sujet ou spécialisé pour les personnes.
+- **Sans fond vert** : détourage par IA, avec trois modèles, du plus rapide au plus précis.
+- **Passage à garder** : début et fin réglables sur la vidéo ; seul ce passage est calculé et exporté.
 - **Export photo** : PNG ou WebP transparent.
-- **Export vidéo** : WebM VP9 transparent avec le son, ou séquence PNG dans un ZIP pour le montage.
+- **Export vidéo** : WebM VP9 transparent avec le son, ou séquence PNG dans un ZIP pour le montage. Définition réductible en 1080p, 720p ou 480p.
 
 ## Mettre en ligne
 
@@ -37,6 +38,19 @@ Pour obtenir un MOV ProRes 4444 avec alpha à partir du WebM :
 ffmpeg -c:v libvpx-vp9 -i clip-sans-fond.webm -c:v prores_ks -profile:v 4444 -pix_fmt yuva444p10le -c:a pcm_s16le clip.mov
 ```
 
+## Vitesse
+
+Mesures sur une puce Intel UHD (i7-11800H), export 1080p avec l'encodage :
+
+| Méthode | Temps par image |
+|---|---|
+| Fond vert | 0,05 s |
+| IA « Personne, très rapide » | 0,1 s |
+| IA « Personnes, plus fin » | 0,4 s |
+
+Sur un PC portable à deux cartes graphiques, Chrome utilise souvent la moins puissante. Pour les deux modèles les plus lourds :
+**Paramètres Windows → Système → Écran → Graphiques → Chrome → Options → Hautes performances**, puis relancer Chrome.
+
 ## Organisation
 
 | Fichier | Rôle |
@@ -56,6 +70,7 @@ Chargés à l'usage depuis jsDelivr et Hugging Face, versions figées.
 |---|---|
 | [Transformers.js](https://github.com/huggingface/transformers.js) | Apache 2.0 |
 | [Mediabunny](https://github.com/Vanilagy/mediabunny) | MPL 2.0 |
+| [MediaPipe Selfie Segmentation](https://huggingface.co/onnx-community/mediapipe_selfie_segmentation) (personne, très rapide) | Apache 2.0 |
 | [MODNet](https://huggingface.co/Xenova/modnet) (personnes) | Apache 2.0 |
 | [BiRefNet lite](https://huggingface.co/wonfy/BiRefNet_lite-ONNX-webgpu) (tout sujet) | MIT |
 | [BiRefNet lite 512](https://huggingface.co/studioludens/birefnet-lite-512) (sans WebGPU complet) | MIT |
