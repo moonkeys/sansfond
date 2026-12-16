@@ -97,6 +97,28 @@ vec4 nearest(sampler2D sure, vec2 p, float from) {
   return vec4(sum.rgb / max(sum.a, 1e-4), min(1.0, sum.a * 8.0));
 }`;
 
+// Après les bords : liserés laissés par un objet enlevé.
+const FRAG_RIM = `${COMMON}
+uniform sampler2D uAlpha, uObjects;
+uniform vec2 uReach;
+uniform float uLevel;
+uniform vec4 uTouchRect;
+void main() {
+  // Le contour d'un objet enlevé ne tombe jamais pile sur celui du sujet : il en reste un fin liseré.
+  // Tout près de l'objet, on ne garde que ce qui touche une zone pleine du sujet.
+  float a = texture(uAlpha, uv).r, erased = 0.0, body = textureLod(uAlpha, uv, uLevel).r;
+  if (a > 0.0) {
+    for (int i = 0; i < 12; i++) {
+      float t = float(i) * 0.5236;
+      vec2 at = uv + vec2(cos(t), sin(t)) * uReach;
+      erased = max(erased, texture(uObjects, uTouchRect.xy + at * uTouchRect.zw).r);
+      body = max(body, textureLod(uAlpha, at, uLevel).r);
+    }
+    a *= mix(1.0, smoothstep(0.7, 0.95, body), smoothstep(0.3, 0.7, erased));
+  }
+  outColor = vec4(a, 4.0 * a * (1.0 - a), 0.0, 1.0);
+}`;
+
 // 3. Bords : chaque pixel hésitant est un mélange du sujet et du fond voisins ; on en retrouve la part.
 // C'est ce qui rend les mèches de cheveux et le flou de mouvement.
 const FRAG_REFINE = `${COMMON}
@@ -221,7 +243,7 @@ export class Compositor {
   #setup() {
     const { gl } = this;
     this.programs = {
-      alpha: this.#program(FRAG_ALPHA), sure: this.#program(FRAG_SURE), refine: this.#program(FRAG_REFINE),
+      alpha: this.#program(FRAG_ALPHA), sure: this.#program(FRAG_SURE), refine: this.#program(FRAG_REFINE), rim: this.#program(FRAG_RIM),
       morph: this.#program(FRAG_MORPH), blur: this.#program(FRAG_BLUR), final: this.#program(FRAG_FINAL),
     };
     // Sans ce format, les couleurs voisines sont moins précises, mais tout fonctionne.
@@ -329,6 +351,7 @@ export class Compositor {
   setObjects(map) {
     const gl = this.gl;
     this.hasObjects = !!map;
+    this.hasErased = !!map?.erased;
     gl.bindTexture(gl.TEXTURE_2D, this.objects);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, map?.width ?? 1, map?.height ?? 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, map?.data ?? new Uint8Array(4));
   }
@@ -374,7 +397,7 @@ export class Compositor {
   }
 
   render(s, view = 'result') {
-    const gl = this.gl, { alpha, sure, refine, morph, blur, final } = this.programs;
+    const gl = this.gl, { alpha, sure, refine, rim, morph, blur, final } = this.programs;
     const mode = { chroma: 0, ai: 1, mix: 2 }[s.mode];
     const key = s.key.map((v) => v / 255);
     if (!this.hasPlate) { this.setPlate({ data: new Uint8Array([...s.key.map(Math.round), 255]), width: 1, height: 1 }); this.hasPlate = false; }
@@ -415,6 +438,15 @@ export class Compositor {
         });
         swap();
         neighbours();
+      }
+      if (this.hasErased) {
+        const reach = long / 110;
+        this.#pass(rim, next, { uAlpha: cur.tex, uObjects: this.objects }, (u) => {
+          gl.uniform2f(u.uReach, reach / this.width, reach / this.height);
+          gl.uniform1f(u.uLevel, Math.log2(reach * 1.2));
+          gl.uniform4fv(u.uTouchRect, this.touchRect);
+        });
+        swap();
       }
     }
     if (s.grow) {

@@ -279,13 +279,42 @@ function pose(mask, aspect = 1) {
 // Passe d'un masque signé à une couverture de 0 à 255, adoucie au bord.
 const COVER = Uint8Array.from({ length: 256 }, (_, i) => 255 / (1 + Math.exp(-((i << 24) >> 24) * 0.2)));
 
+const solids = new WeakMap();
+/** Le modèle hésite parfois en plein milieu d'un objet : loin du contour, on tranche, pour ne pas laisser de voile. */
+function solid(mask) {
+  let out = solids.get(mask);
+  if (out) return out;
+  const R = 3, inside = new Uint8Array(mask.length), row = new Uint8Array(mask.length);
+  for (let i = 0; i < mask.length; i++) inside[i] = mask[i] > 0 ? 1 : 0;
+  // Part de points dedans dans le carré voisin, en deux passes.
+  for (let y = 0; y < SIDE; y++) {
+    for (let x = 0; x < SIDE; x++) {
+      let n = 0;
+      for (let d = -R; d <= R; d++) n += inside[y * SIDE + Math.min(SIDE - 1, Math.max(0, x + d))];
+      row[y * SIDE + x] = n;
+    }
+  }
+  out = new Int8Array(mask);
+  const all = (2 * R + 1) ** 2;
+  for (let y = 0; y < SIDE; y++) {
+    for (let x = 0; x < SIDE; x++) {
+      let n = 0;
+      for (let d = -R; d <= R; d++) n += row[Math.min(SIDE - 1, Math.max(0, y + d)) * SIDE + x];
+      const i = y * SIDE + x;
+      if (n === all) out[i] = Math.max(out[i], 60); else if (!n) out[i] = Math.min(out[i], -60);
+    }
+  }
+  solids.set(mask, out);
+  return out;
+}
+
 /** Compose les objets d'un instant : rouge = enlever, vert = garder. Renvoie null s'il n'y en a pas. */
 export function drawObjects(objects, time) {
   if (!objects.length) return null;
   const data = new Uint8Array(SIDE * SIDE * 4);
   const clamp = (v) => (v < 0 ? 0 : v > SIDE - 1 ? SIDE - 1 : (v + 0.5) | 0);
   for (const object of objects) {
-    const { mask, next, u, from, to, turn } = maskAt(object, time), channel = object.type === 'erase' ? 0 : 1;
+    const { mask: raw, next: after, u, from, to, turn } = maskAt(object, time), mask = raw && solid(raw), next = after && solid(after), channel = object.type === 'erase' ? 0 : 1;
     if (!mask) continue;
     if (!next) {
       for (let i = 0; i < mask.length; i++) data[i * 4 + channel] = Math.max(data[i * 4 + channel], COVER[mask[i] & 255]);
@@ -305,5 +334,5 @@ export function drawObjects(objects, time) {
       }
     }
   }
-  return { data, width: SIDE, height: SIDE };
+  return { data, width: SIDE, height: SIDE, erased: objects.some((o) => o.type === 'erase') };
 }

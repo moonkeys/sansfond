@@ -1259,7 +1259,8 @@ async function selectAt(e) {
     console.error(error);
     showError(`Le choix au clic n’a pas fonctionné. ${offline('utilisez le pinceau')} Détail : ${error.message}`);
   } finally {
-    if (media === target) { setStatus(null); trackAll(); }
+    // Le détourage de l'image peut encore être en cours derrière.
+    if (media === target) { setStatus(aiBusy ? 'Détourage en cours…' : null); trackAll(); }
   }
 }
 
