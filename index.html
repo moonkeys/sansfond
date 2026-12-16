@@ -6,6 +6,9 @@
   <title>Sansfond : détourer photos et vidéos</title>
   <meta name="description" content="Enlevez le fond de vos photos et vidéos, avec ou sans fond vert, et exportez-les en transparence. Tout est traité dans votre navigateur.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2300b140'/%3E%3Cpath d='M16 0h10a6 6 0 0 1 6 6v20a6 6 0 0 1-6 6H16z' fill='%23fff'/%3E%3Cpath d='M16 0h8v8h-8zM24 8h8v8h-8zM16 16h8v8h-8zM24 24h8v2a6 6 0 0 1-6 6h-2z' fill='%23bbb'/%3E%3C/svg%3E">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#1d1d1d">
   <link rel="stylesheet" href="css/style.css">
   <script type="module" src="js/app.js"></script>
 </head>
@@ -47,6 +50,7 @@
     <p id="filename">Vos fichiers restent sur votre appareil.</p>
     <div class="top-end">
       <span id="saved" class="saved" role="status"></span>
+      <button id="install" class="plain" title="Ouvrir Sansfond comme un logiciel, même sans connexion" hidden><svg class="ico" aria-hidden="true"><use href="#i-monitor-down"/></svg><span>Installer</span></button>
       <button id="help" class="plain icon" aria-label="Raccourcis clavier" title="Raccourcis clavier (?)"><svg class="ico" aria-hidden="true"><use href="#i-keyboard"/></svg></button>
       <button id="change" class="plain" aria-label="Ajouter des fichiers" title="Ajouter des fichiers" hidden><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg><span>Ajouter des fichiers</span></button>
       <button id="close-all" class="plain icon" aria-label="Tout fermer" title="Tout fermer et repartir de zéro" hidden><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>

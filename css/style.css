@@ -339,7 +339,7 @@ dialog h2 { font-size: 15px; font-weight: 600; }
   :is(.edge, .mark)::before { inset: 0 -12px; }
   .dims, #help, .saved:not([data-state="failed"]) { display: none; }
   .icon { width: 36px; }
-  #change span { display: none; }
+  :is(#change, #install) span { display: none; }
   #crop-toggle { margin-left: auto; }
   .tl-tools kbd { display: none; }
   .primary, .plain { min-height: 36px; }

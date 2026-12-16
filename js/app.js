@@ -183,12 +183,15 @@ function applyMatte(look, frame, w, h, matte, entry, stage = compositor) {
   stage.setTrust(trustOf(look, frame, w, h, matte, entry));
 }
 
+/** Conseil à donner quand un modèle ne se charge pas. */
+const offline = (otherwise) => (navigator.onLine ? `Vérifiez votre connexion, ou ${otherwise}.` : `Vous êtes hors connexion et ce modèle n’a encore jamais été chargé : reconnectez-vous une fois, ou ${otherwise}.`);
+
 function aiFailed(target, e) {
   console.error(e);
   setStatus(null);
   aiDirty = false;
   target.video?.pause();
-  showError('Le détourage automatique n’a pas fonctionné. Vérifiez votre connexion, ou choisissez un modèle plus léger. Détail : ' + e.message);
+  showError(`Le détourage automatique n’a pas fonctionné. ${offline('choisissez un autre modèle')} Détail : ${e.message}`);
 }
 
 /** Détoure l'image affichée, à l'arrêt ou pour une photo. */
@@ -1254,7 +1257,7 @@ async function selectAt(e) {
   } catch (error) {
     if (error.name === 'AbortError' || media !== target) return;
     console.error(error);
-    showError(`Le choix au clic n’a pas fonctionné. Vérifiez votre connexion, ou utilisez le pinceau. Détail : ${error.message}`);
+    showError(`Le choix au clic n’a pas fonctionné. ${offline('utilisez le pinceau')} Détail : ${error.message}`);
   } finally {
     if (media === target) { setStatus(null); trackAll(); }
   }
@@ -1847,6 +1850,14 @@ async function clearScratch() {
 }
 if (navigator.locks && navigator.storage?.getDirectory) clearScratch();
 resume().catch((e) => console.warn('Reprise impossible', e));
+navigator.serviceWorker?.register('sw.js').catch((e) => console.warn('Hors ligne indisponible', e));
+
+// Chrome et Edge proposent d'installer le site comme un logiciel.
+addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  $('install').hidden = false;
+  $('install').onclick = () => { $('install').hidden = true; e.prompt(); };
+});
 
 (async () => {
   const adapter = await navigator.gpu?.requestAdapter().catch(() => null);
