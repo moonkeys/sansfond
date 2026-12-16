@@ -1,4 +1,4 @@
-// Moteur de rendu WebGL2 : calcule la couche alpha (fond vert ou masque IA),
+// Moteur de rendu WebGL2 : calcule la couche alpha (fond vert, masque IA ou les deux),
 // l'affine, puis nettoie les couleurs du bord. Sert à l'aperçu ET à l'export.
 
 const VERT = `#version 300 es
@@ -31,28 +31,39 @@ float keyAmount(vec2 c, vec2 key) {
   return max(0.0, along - across * 0.8) / len;
 }`;
 
-// 1. Alpha brut
+// 1. Alpha brut. Modes : 0 = couleur, 1 = IA, 2 = couleur dans l'écran vert et IA autour.
 const FRAG_ALPHA = `${COMMON}
-uniform sampler2D uSrc, uMatte;
+uniform sampler2D uSrc, uMatte, uTrust, uTouch;
 uniform vec2 uPx;
 uniform int uMode;
 uniform vec3 uKey;
-uniform vec2 uRange;
+uniform vec2 uRange, uCut;
+uniform float uShade;
+uniform vec4 uTouchRect;
 void main() {
-  float a;
-  if (uMode == 0) {
+  // Retouches au pinceau : rouge = enlever, vert = garder.
+  vec2 touch = texture(uTouch, uTouchRect.xy + uv * uTouchRect.zw).rg;
+  float a = 1.0;
+  if (uMode != 1) {
     // La couleur des vidéos et JPEG est souvent sous-échantillonnée : on lisse la teinte seule.
     vec3 c = texture(uSrc, uv).rgb * 2.0;
     c += texture(uSrc, uv + uPx * vec2( 0.75,  0.75)).rgb;
     c += texture(uSrc, uv + uPx * vec2(-0.75,  0.75)).rgb;
     c += texture(uSrc, uv + uPx * vec2( 0.75, -0.75)).rgb;
     c += texture(uSrc, uv + uPx * vec2(-0.75, -0.75)).rgb;
-    float s = keyAmount(chroma(c / 6.0), chroma(uKey));
+    c /= 6.0;
+    float s = keyAmount(chroma(c), chroma(uKey));
+    // Le tissu à l'ombre est moins coloré : on le juge comme s'il était éclairé.
+    float lit = clamp(luma(uKey) / max(luma(c), 0.02), 1.0, 3.0);
+    s *= mix(1.0, lit, uShade * smoothstep(0.1, 0.3, s));
     a = clamp((uRange.y - s) / max(uRange.y - uRange.x, 1e-3), 0.0, 1.0);
-  } else {
-    a = smoothstep(uRange.x, uRange.y, texture(uMatte, uv).r);
   }
-  outColor = vec4(a, 0.0, 0.0, 1.0);
+  if (uMode != 0) {
+    float m = smoothstep(uCut.x, uCut.y, texture(uMatte, uv).r);
+    a *= uMode == 2 ? mix(m, 1.0, max(texture(uTrust, uv).r, touch.g)) : m;
+  }
+  if (uMode != 2) a = max(a, touch.g);
+  outColor = vec4(a * (1.0 - touch.r), 0.0, 0.0, 1.0);
 }`;
 
 // 2. Rétrécir / élargir
@@ -110,10 +121,6 @@ void main() {
     // Retire la part de fond mélangée aux pixels semi-transparents...
     vec3 f = clamp((c - (1.0 - a) * uKey) / max(a, 0.15), 0.0, 1.0);
     c = mix(c, f, uSpill);
-    // ...puis le reflet coloré qui reste sur le sujet.
-    vec2 ck = chroma(uKey), cc = chroma(c);
-    cc -= ck * keyAmount(cc, ck) * uSpill;
-    c = clamp(fromYC(luma(c), cc), 0.0, 1.0);
   } else if (uClean && a < 0.99) {
     // Estime la vraie couleur du sujet et du fond autour du pixel pour éviter un liseré.
     vec3 fSum = vec3(0.0), bSum = vec3(0.0);
@@ -136,6 +143,12 @@ void main() {
       c = clamp(f + a * (c - a * f - (1.0 - a) * b), 0.0, 1.0);
     }
   }
+  if (uMode != 1) {
+    // ...puis le reflet coloré qui reste sur le sujet.
+    vec2 ck = chroma(uKey), cc = chroma(c);
+    cc -= ck * keyAmount(cc, ck) * uSpill;
+    c = clamp(fromYC(luma(c), cc), 0.0, 1.0);
+  }
   outColor = vec4(c, a);
 }`;
 
@@ -157,9 +170,14 @@ export class Compositor {
     this.maxSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
     this.src = this.#texture();
     this.matte = this.#texture();
+    this.trust = this.#texture();
+    this.touch = this.#texture();
+    this.touchRect = [0, 0, 1, 1];
     this.targets = [];
     this.width = this.height = 0;
     this.setMatte(null);
+    this.setTrust(null);
+    this.setTouch(null);
   }
 
   #shader(type, code) {
@@ -221,9 +239,27 @@ export class Compositor {
 
   /** matte : { data: Uint8Array, width, height }, ou null pour tout garder */
   setMatte(matte) {
-    const gl = this.gl, m = matte ?? { data: new Uint8Array([255]), width: 1, height: 1 };
-    gl.bindTexture(gl.TEXTURE_2D, this.matte);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, m.width, m.height, 0, gl.RED, gl.UNSIGNED_BYTE, m.data);
+    this.#grey(this.matte, matte ?? { data: new Uint8Array([255]), width: 1, height: 1 });
+  }
+
+  /** Zones où la couleur décide seule, en mode combiné ; null : nulle part. */
+  setTrust(map) {
+    this.#grey(this.trust, map ?? { data: new Uint8Array([0]), width: 1, height: 1 });
+  }
+
+  /** Retouches : canvas noir, rouge et vert, et la part [x, y, l, h] qui couvre l'image affichée. */
+  setTouch(source, rect = [0, 0, 1, 1]) {
+    const gl = this.gl;
+    this.touchRect = rect;
+    gl.bindTexture(gl.TEXTURE_2D, this.touch);
+    if (source) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+  }
+
+  #grey(tex, { data, width, height }) {
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, data);
   }
 
   #pass({ p, loc }, target, textures, set) {
@@ -244,25 +280,20 @@ export class Compositor {
 
   render(s, view = 'result') {
     const gl = this.gl, { alpha, morph, blur, final } = this.programs;
-    const mode = s.mode === 'chroma' ? 0 : 1;
+    const mode = { chroma: 0, ai: 1, mix: 2 }[s.mode];
     const key = s.key.map((v) => v / 255);
-    let lo, hi;
-    if (mode === 0) {
-      hi = 1 - (s.tolerance / 100) * 0.9;
-      lo = hi * (1 - s.softness / 100) * 0.97;
-    } else {
-      const half = 0.48 * (1 - s.hardness / 100) + 0.01;
-      const mid = 0.02 + (s.threshold / 100) * 0.96;
-      lo = Math.max(0, mid - half);
-      hi = Math.min(1, mid + half);
-    }
+    const hi = 1 - (s.tolerance / 100) * 0.9, lo = hi * (1 - s.softness / 100) * 0.97;
+    const half = 0.48 * (1 - s.hardness / 100) + 0.01, mid = 0.02 + (s.threshold / 100) * 0.96;
 
     let [cur, next] = this.targets;
     const swap = () => { [cur, next] = [next, cur]; };
-    this.#pass(alpha, cur, { uSrc: this.src, uMatte: this.matte }, (u) => {
+    this.#pass(alpha, cur, { uSrc: this.src, uMatte: this.matte, uTrust: this.trust, uTouch: this.touch }, (u) => {
       gl.uniform1i(u.uMode, mode);
       gl.uniform3fv(u.uKey, key);
       gl.uniform2f(u.uRange, lo, hi);
+      gl.uniform2f(u.uCut, Math.max(0, mid - half), Math.min(1, mid + half));
+      gl.uniform1f(u.uShade, s.shade / 100);
+      gl.uniform4fv(u.uTouchRect, this.touchRect);
     });
     if (s.grow) {
       this.#pass(morph, next, { uAlpha: cur.tex }, (u) => gl.uniform1f(u.uGrow, s.grow));
@@ -283,42 +314,4 @@ export class Compositor {
       gl.uniform1f(u.uRadius, Math.max(4, Math.max(this.width, this.height) / 110));
     });
   }
-}
-
-/**
- * Cherche un fond vert ou bleu uni sur les bords de l'image.
- * @returns {{ key: number[], name: string } | null}
- */
-export function detectScreen(source, w, h) {
-  const scale = 160 / Math.max(w, h);
-  const cw = Math.max(8, Math.round(w * scale)), ch = Math.max(8, Math.round(h * scale));
-  const ctx = new OffscreenCanvas(cw, ch).getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(source, 0, 0, cw, ch);
-  const { data } = ctx.getImageData(0, 0, cw, ch);
-  const band = Math.max(2, Math.round(Math.min(cw, ch) * 0.08));
-  const found = { vert: [], bleu: [] };
-  let total = 0;
-  for (let y = 0; y < ch; y++) {
-    for (let x = 0; x < cw; x++) {
-      // Le bas est ignoré : le sujet y touche presque toujours le cadre.
-      if (y >= band && x >= band && x < cw - band) continue;
-      total++;
-      const i = (y * cw + x) * 4, r = data[i], g = data[i + 1], b = data[i + 2];
-      if (data[i + 3] < 200) continue;
-      const max = Math.max(r, g, b), sat = max ? (max - Math.min(r, g, b)) / max : 0;
-      if (max < 45 || sat < 0.35) continue;
-      if (g === max && g - b > 0.18 * g && g - r > 0.22 * g) found.vert.push([r, g, b]);
-      else if (b === max && sat > 0.6 && b - g > 0.3 * b) found.bleu.push([r, g, b]);
-    }
-  }
-  for (const [name, px] of Object.entries(found)) {
-    if (px.length / total < (name === 'vert' ? 0.4 : 0.6)) continue;
-    const key = [0, 1, 2].map((c) => px.map((p) => p[c]).sort((a, b) => a - b)[px.length >> 1]);
-    // Un vrai fond est homogène en teinte ; un feuillage ou un ciel l'est beaucoup moins.
-    const hue = (p) => { const s = p[0] + p[1] + p[2] || 1; return [p[0] / s, p[1] / s]; };
-    const hk = hue(key);
-    const spread = px.reduce((t, p) => { const q = hue(p); return t + Math.hypot(q[0] - hk[0], q[1] - hk[1]); }, 0) / px.length;
-    if (spread < 0.05) return { key, name };
-  }
-  return null;
 }

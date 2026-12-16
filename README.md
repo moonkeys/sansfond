@@ -6,6 +6,8 @@ Tout se passe dans le navigateur : aucun fichier n'est envoyé sur un serveur.
 ## Fonctions
 
 - **Fond vert ou bleu** : couleur reconnue automatiquement, pipette, tolérance, retrait des reflets. Aperçu en temps réel.
+- **Fond vert qui ne remplit pas l'image** : mode combiné, choisi automatiquement. Dans l'écran vert, la couleur décide (vert sous un bras, manche de guitare) ; autour, l'IA enlève la pièce.
+- **Retouches** : pinceau pour enlever ou garder une zone, fixe pendant toute la vidéo.
 - **Sans fond vert** : détourage par IA, avec trois modèles, du plus rapide au plus précis.
 - **Plusieurs fichiers à la fois** : photos et vidéos mélangées, réglages propres à chacune ou copiés sur toutes, export de tout le lot dans un dossier (Chrome, Edge) ou en téléchargements successifs. Un fichier en échec n'arrête pas les autres.
 - **Passage à garder** : timeline avec vignettes, son et timecode ; seul le passage choisi est calculé et exporté.
@@ -71,7 +73,8 @@ Sur un PC portable à deux cartes graphiques, Chrome utilise souvent la moins pu
 | `js/pool.js` | Liste des fichiers ouverts |
 | `js/timeline.js` | Règle, vignettes, forme d'onde, coupes |
 | `js/crop.js` | Cadre de recadrage |
-| `js/compositor.js` | Incrustation, contours et couleurs (WebGL 2), détection du fond vert |
+| `js/compositor.js` | Incrustation, contours et couleurs (WebGL 2) |
+| `js/screen.js` | Détection du fond vert et de sa place dans l'image |
 | `js/segment.worker.js` | Modèles IA, dans un worker |
 | `js/segmenter.js` | Dialogue avec le worker, stabilisation entre images |
 | `js/video.js` | Décodage et export vidéo (WebCodecs) |

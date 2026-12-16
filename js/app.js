@@ -1,4 +1,5 @@
-import { Compositor, detectScreen } from './compositor.js';
+import { Compositor } from './compositor.js';
+import { detectScreen, trustMap } from './screen.js';
 import { Segmenter, steady } from './segmenter.js';
 import { Timeline, timecode } from './timeline.js';
 import { CropBox } from './crop.js';
@@ -10,12 +11,13 @@ const radios = (name) => [...document.querySelectorAll(`input[name="${name}"]`)]
 const setRadio = (name, value) => radios(name).forEach((r) => { r.checked = r.value === value; });
 
 const DEFAULTS = {
-  key: [0, 177, 64], tolerance: 35, softness: 80, spill: 100,
+  key: [0, 177, 64], tolerance: 35, softness: 80, shade: 40, spill: 100,
   threshold: 50, hardness: 10, clean: true, grow: 0, feather: 0,
 };
 const SLIDERS = {
   chroma: [
     ['tolerance', 'Tolérance', 0, 100, 1, 'Augmentez si du fond reste visible'],
+    ['shade', 'Vert à l’ombre', 0, 100, 1, 'Enlève le vert sombre, par exemple sous un bras'],
     ['softness', 'Douceur', 0, 100, 1, 'Conserve cheveux et transparences'],
     ['spill', 'Retirer les reflets', 0, 100, 1, 'Enlève la teinte verte sur le sujet'],
   ],
@@ -61,7 +63,7 @@ let view = 'result';
 let detectedKey = null;
 let exporting = null;  // AbortController pendant un export
 let picking = false;
-let matted = null;     // { bitmap, model } de la photo dont le masque est affiché
+let matted = null;     // { bitmap, model, matte } : dernier masque calculé pour une photo
 let realSize = false;
 let cropping = false;
 let reading = null;    // AbortController de la lecture des vignettes et du son
@@ -128,8 +130,14 @@ function source() {
 
 let aiBusy = false, aiDirty = false;
 
+/** Donne le masque au rendu et, en mode combiné, repère où la couleur doit l'emporter. */
+function applyMatte({ mode, key }, frame, matte) {
+  compositor.setMatte(matte);
+  compositor.setTrust(mode === 'mix' ? trustMap(frame, frame.width, frame.height, key, matte) : null);
+}
+
 async function refreshAI() {
-  if (!media || settings.mode !== 'ai' || exporting || cropping) return;
+  if (!media || settings.mode === 'chroma' || exporting || cropping) return;
   if (aiBusy) { aiDirty = true; return; }
   aiBusy = true;
   const target = media, { crop } = media, model = settings.model;
@@ -139,11 +147,12 @@ async function refreshAI() {
     if (!playing) setStatus('Détourage en cours…');
     // On fige l'image analysée pour que le masque tombe toujours sur la bonne image.
     frame = target.bitmap ?? await createImageBitmap(source());
-    const matte = await segmenter.run(frame, frame.width, frame.height, model, !!target.video);
-    if (media === target && settings.mode === 'ai' && settings.model === model && media.crop === crop && !exporting && !cropping) {
+    const known = target.bitmap && matted?.bitmap === target.bitmap && matted.model === model;
+    const matte = known ? matted.matte : await segmenter.run(frame, frame.width, frame.height, model, !!target.video);
+    if (target.bitmap) matted = { bitmap: target.bitmap, model, matte };
+    if (media === target && settings.mode !== 'chroma' && settings.model === model && media.crop === crop && !exporting && !cropping) {
       compositor.setSource(frame, frame.width, frame.height);
-      compositor.setMatte(matte);
-      matted = { bitmap: target.bitmap, model };
+      applyMatte(settings, frame, matte);
       render();
     }
     if (media === target) { setStatus(null); showError(null); }
@@ -175,7 +184,7 @@ function refresh() {
     render();
     return;
   }
-  if (settings.mode === 'ai') { refreshAI(); return; }
+  if (settings.mode !== 'chroma') { refreshAI(); return; }
   setStatus(null);
   compositor.setSource(source(), media.width, media.height);
   render();
@@ -300,8 +309,8 @@ function readPosters(clips) {
 /** Met de côté les réglages du fichier affiché, pour les retrouver en y revenant. */
 function stash() {
   if (!media) return;
-  const { clip, cut, crop, ratio, fps } = media;
-  clip.saved = { look: { ...settings }, cut, crop, ratio, fps };
+  const { clip, cut, crop, ratio, fps, strokes } = media;
+  clip.saved = { look: { ...settings }, cut, crop, ratio, fps, strokes };
 }
 
 let opening = 0;
@@ -332,9 +341,9 @@ async function openClip(clip, { quiet = false } = {}) {
   if (media?.video) { media.video.pause(); media.video.removeAttribute('src'); URL.revokeObjectURL(media.url); }
   // L'IA lit peut-être encore l'ancien bitmap : on le laisse au ramasse-miettes.
   if (cropping) closeCrop();
-  const { look, crop = null, ratio, fps = 25, cut = next.cut } = clip.saved ?? {};
+  const { look, crop = null, ratio, fps = 25, cut = next.cut, strokes = [] } = clip.saved ?? {};
   const full = { w: next.width, h: next.height };
-  media = { ...next, clip, file: clip.file, name: clip.name, full, crop, ratio, fps, cut, bitmap };
+  media = { ...next, clip, file: clip.file, name: clip.name, full, crop, ratio, fps, cut, strokes, bitmap };
   $('filename').textContent = clip.file.name || 'Image collée';
 
   const screen = detectScreen(next.whole ?? media.video, full.w, full.h);
@@ -342,12 +351,12 @@ async function openClip(clip, { quiet = false } = {}) {
   media.width = crop?.w ?? full.w;
   media.height = crop?.h ?? full.h;
   const model = look?.model ?? (media.kind === 'video' ? 'live' : navigator.gpu ? 'precise' : 'fast');
-  const mode = look?.mode ?? (screen ? 'chroma' : 'ai');
+  const mode = look?.mode ?? (!screen ? 'ai' : screen.partial ? 'mix' : 'chroma');
   // Inutile de finir de charger un modèle dont le nouveau fichier ne se servira pas.
   if (aiBusy && !quiet && (mode === 'chroma' || model !== settings.model)) segmenter.cancel();
   Object.assign(settings, defaultsFor(media, model), { mode }, look);
   $('detected').textContent = (screen
-    ? `Fond ${screen.name} reconnu.`
+    ? `Fond ${screen.name} reconnu.${screen.partial ? ' Il ne remplit pas l’image : l’IA enlève ce qui dépasse autour.' : ''}`
     : 'Pas de fond vert reconnu : le sujet est repéré automatiquement.')
     + (media.reduced ? ` Image réduite à ${full.w} × ${full.h} px pour tenir en mémoire.` : '');
 
@@ -362,12 +371,13 @@ async function openClip(clip, { quiet = false } = {}) {
   main.dataset.state = 'ready';
   pool.setCurrent(clip);
   setPicking(false);
+  setBrush(null);
+  paintTouch();
   view = 'result';
   setRadio('view', view);
   realSize = false;
   $('zoom').setAttribute('aria-pressed', 'false');
   compositor.setMatte(null);
-  matted = null;
   compositor.setSource(source(), media.width, media.height);
   syncControls();
   syncSize();
@@ -376,7 +386,7 @@ async function openClip(clip, { quiet = false } = {}) {
   if (quiet) return null;
   refresh();
   // Pendant le premier calcul IA, on montre l'original plutôt qu'une zone vide.
-  if (settings.mode === 'ai') render();
+  if (settings.mode !== 'chroma') render();
   return null;
 }
 
@@ -556,7 +566,7 @@ addEventListener('keydown', (e) => {
     if (e.key === 'Enter') applyCrop(); else cancelCrop();
     return;
   }
-  if (e.key === 'Escape' && picking) { setPicking(false); return; }
+  if (e.key === 'Escape' && (picking || brush)) { setPicking(false); setBrush(null); return; }
   if (!media.video || exporting || e.target.closest('input[type="number"], select')) return;
   const act = {
     ' ': togglePlay, i: startHere, o: endHere, ArrowLeft: () => step(-1), ArrowRight: () => step(1), Home: goStart, End: goEnd,
@@ -596,6 +606,7 @@ function openCrop() {
   goTo('cut');
   media.video?.pause();
   setPicking(false);
+  setBrush(null);
   cropping = true;
   $('crop-toggle').setAttribute('aria-pressed', 'true');
   $('crop-toggle').textContent = 'Appliquer';
@@ -649,8 +660,9 @@ async function setCrop(rect) {
 /** Affiche la zone gardée ; en attendant le nouveau masque, on la montre telle quelle. */
 function showKept() {
   compositor.setMatte(null);
-  matted = null;
+  compositor.setTrust(null);
   compositor.setSource(source(), media.width, media.height);
+  paintTouch();
   syncSize();
   render();
   refresh();
@@ -668,11 +680,95 @@ $('crop-cancel').onclick = cancelCrop;
 $('crop-clear').onclick = () => { media.ratio = ''; setCrop(null); };
 $('ratio').onchange = (e) => cropBox.setRatio(ratioOf(e.target.value));
 
+/* ---------- Retouches au pinceau ---------- */
+
+// Traits en coordonnées de l'image entière (0 à 1) : ils survivent au recadrage et à la réduction.
+let brush = null; // null | 'erase' | 'keep'
+const touchCtx = document.createElement('canvas').getContext('2d');
+
+function paintTouch() {
+  const { full: { w, h }, crop, strokes } = media;
+  if (strokes.length) {
+    const c = touchCtx.canvas, k = 768 / Math.max(w, h);
+    c.width = Math.max(1, Math.round(w * k));
+    c.height = Math.max(1, Math.round(h * k));
+    touchCtx.fillRect(0, 0, c.width, c.height);
+    touchCtx.lineCap = touchCtx.lineJoin = 'round';
+    for (const s of strokes) {
+      touchCtx.strokeStyle = s.type === 'erase' ? '#f00' : '#0f0';
+      touchCtx.lineWidth = s.size * 768;
+      touchCtx.beginPath();
+      s.points.forEach(([x, y], i) => touchCtx[i ? 'lineTo' : 'moveTo'](x * c.width, y * c.height));
+      // Un simple clic pose un point.
+      if (s.points.length === 1) touchCtx.lineTo(s.points[0][0] * c.width + 0.01, s.points[0][1] * c.height);
+      touchCtx.stroke();
+    }
+    compositor.setTouch(c, crop ? [crop.x / w, crop.y / h, crop.w / w, crop.h / h] : [0, 0, 1, 1]);
+  } else compositor.setTouch(null);
+  $('touch-undo').disabled = $('touch-clear').disabled = !strokes.length;
+}
+
+function setBrush(type) {
+  if (type && (exporting || !media)) return;
+  if (type && cropping) applyCrop();
+  if (type && picking) setPicking(false);
+  brush = type;
+  for (const name of ['erase', 'keep']) $(`brush-${name}`).setAttribute('aria-pressed', String(brush === name));
+  scroller.classList.toggle('brushing', !!brush);
+  $('brush-cursor').hidden = true;
+  if (brush && view === 'original') { view = 'result'; setRadio('view', view); render(); }
+}
+
+const imagePoint = (e) => {
+  const box = canvas.getBoundingClientRect(), { full, crop, width, height } = media;
+  return [
+    (((e.clientX - box.left) / box.width) * width + (crop?.x ?? 0)) / full.w,
+    (((e.clientY - box.top) / box.height) * height + (crop?.y ?? 0)) / full.h,
+  ];
+};
+const brushSize = () => +$('brush-size').value / 100;
+
+canvas.addEventListener('pointerdown', (e) => {
+  if (!brush || e.button || !media || exporting) return;
+  e.preventDefault();
+  const target = media, stroke = { type: brush, size: brushSize(), points: [imagePoint(e)] };
+  media.strokes.push(stroke);
+  canvas.setPointerCapture(e.pointerId);
+  const draw = () => { paintTouch(); render(); };
+  const move = (ev) => {
+    if (media !== target) return;
+    for (const p of ev.getCoalescedEvents?.() ?? [ev]) stroke.points.push(imagePoint(p));
+    draw();
+  };
+  const stop = () => {
+    canvas.removeEventListener('pointermove', move);
+    canvas.removeEventListener('pointerup', stop);
+    canvas.removeEventListener('pointercancel', stop);
+  };
+  canvas.addEventListener('pointermove', move);
+  canvas.addEventListener('pointerup', stop);
+  canvas.addEventListener('pointercancel', stop);
+  draw();
+});
+// Cercle à la taille du pinceau.
+canvas.addEventListener('pointermove', (e) => {
+  if (!brush || !media) return;
+  const box = canvas.getBoundingClientRect(), dot = $('brush-cursor');
+  const d = brushSize() * Math.max(media.full.w, media.full.h) * (box.width / media.width);
+  Object.assign(dot.style, { width: `${d}px`, height: `${d}px`, left: `${e.clientX - box.left}px`, top: `${e.clientY - box.top}px` });
+  dot.hidden = false;
+});
+canvas.addEventListener('pointerleave', () => { $('brush-cursor').hidden = true; });
+$('brush-erase').onclick = () => setBrush(brush === 'erase' ? null : 'erase');
+$('brush-keep').onclick = () => setBrush(brush === 'keep' ? null : 'keep');
+$('touch-undo').onclick = () => { media.strokes.pop(); paintTouch(); render(); };
+$('touch-clear').onclick = () => { media.strokes = []; paintTouch(); render(); };
+
 /* ---------- Pages ---------- */
 
 function goTo(page) {
   if (page === 'export' && cropping) applyCrop();
-  if (page === 'export' && picking) setPicking(false);
+  if (page === 'export') { setPicking(false); setBrush(null); }
   main.dataset.page = page;
   for (const b of document.querySelectorAll('[data-go]')) {
     if (b.dataset.go === page) b.setAttribute('aria-current', 'page');
@@ -714,6 +810,7 @@ function syncControls() {
 }
 
 function setPicking(on) {
+  if (on) setBrush(null);
   picking = on;
   $('dropper').setAttribute('aria-pressed', String(on));
   $('dropper').textContent = on ? 'Cliquez sur le fond…' : 'Prélever dans l’image';
@@ -736,14 +833,14 @@ radios('back').forEach((r) => {
 $('clean').onchange = (e) => { settings.clean = e.target.checked; render(); };
 $('key').oninput = (e) => {
   settings.key = [1, 3, 5].map((i) => parseInt(e.target.value.slice(i, i + 2), 16));
-  render();
+  refresh();
 };
 $('dropper').onclick = () => setPicking(!picking);
 $('reset').onclick = () => {
   const { mode, model } = settings;
   Object.assign(settings, defaultsFor(media, model), { mode });
   syncControls();
-  render();
+  refresh();
 };
 $('zoom').onclick = () => {
   realSize = !realSize;
@@ -768,6 +865,7 @@ canvas.onclick = (e) => {
   if (sum[3]) settings.key = sum.slice(0, 3).map((v) => Math.round(v / sum[3]));
   syncControls();
   setPicking(false);
+  refresh();
 };
 panel.onsubmit = (e) => e.preventDefault();
 
@@ -834,10 +932,14 @@ async function writeTo(folder, blob, name) {
 }
 
 async function makeImage(type, signal) {
-  if (settings.mode === 'ai' && (matted?.bitmap !== media.bitmap || matted.model !== settings.model)) {
-    compositor.setMatte(await segmenter.run(media.bitmap, media.width, media.height, settings.model, false));
+  if (settings.mode !== 'chroma') {
+    const { bitmap } = media, { model } = settings;
+    if (matted?.bitmap !== bitmap || matted.model !== model) {
+      matted = { bitmap, model, matte: await segmenter.run(bitmap, media.width, media.height, model, false) };
+    }
     setStatus(null);
     signal.throwIfAborted();
+    applyMatte(settings, bitmap, matted.matte);
   }
   compositor.setSource(media.bitmap, media.width, media.height);
   compositor.render(settings, 'result');
@@ -853,11 +955,11 @@ async function makeVideo(type, signal, onProgress) {
   let previous = null;
   const renderFrame = async (frame) => {
     signal.throwIfAborted();
-    if (frozen.mode === 'ai') {
+    if (frozen.mode !== 'chroma') {
       const first = !previous;
       previous = steady(await segmenter.run(frame, frame.width, frame.height, frozen.model, true), previous);
       if (first) setStatus(null); // le modèle est chargé
-      compositor.setMatte(previous);
+      applyMatte(frozen, frame, previous);
     }
     compositor.setSource(frame, frame.width, frame.height);
     compositor.render(frozen, 'result');
@@ -875,7 +977,7 @@ function setExporting(on) {
   $('export-controls').hidden = on;
   $('exporting').hidden = !on;
   for (const id of ['transport', 'timeline', 'change', 'crop-toggle', 'pool']) $(id).inert = on;
-  if (on) { media.video?.pause(); setPicking(false); }
+  if (on) { media.video?.pause(); setPicking(false); setBrush(null); }
   setStatus(null);
 }
 

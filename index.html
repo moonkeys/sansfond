@@ -53,6 +53,7 @@
           <div id="scroller" class="scroller checker" tabindex="0" aria-label="Image en cours">
             <div class="picture">
               <canvas id="canvas"></canvas>
+              <div id="brush-cursor" class="brush-cursor" hidden></div>
               <div id="crop" class="crop" hidden>
                 <div class="crop-frame" tabindex="0" role="group" aria-label="Cadre de recadrage. Flèches pour déplacer, Alt et flèches pour redimensionner.">
                   <i data-handle="n"></i><i data-handle="e"></i><i data-handle="s"></i><i data-handle="w"></i>
@@ -87,12 +88,13 @@
           <summary>Méthode</summary>
           <div class="seg wide" role="radiogroup" aria-label="Méthode">
             <label><input type="radio" name="mode" value="chroma"><span>Fond vert</span></label>
-            <label><input type="radio" name="mode" value="ai"><span>Sans fond vert</span></label>
+            <label title="Écran vert qui ne remplit pas l’image : la couleur décide dedans, l’IA autour"><input type="radio" name="mode" value="mix"><span>Vert + IA</span></label>
+            <label><input type="radio" name="mode" value="ai"><span>Sans vert</span></label>
           </div>
           <p id="detected" class="note"></p>
         </details>
 
-        <details open data-mode="chroma">
+        <details open data-mode="chroma mix">
           <summary>Couleur à enlever</summary>
           <div class="key">
             <input id="key" type="color" value="#00b140" aria-label="Couleur à enlever">
@@ -101,7 +103,7 @@
           <div class="sliders" data-sliders="chroma"></div>
         </details>
 
-        <details open data-mode="ai">
+        <details open data-mode="ai mix">
           <summary>Sujet</summary>
           <div class="choices">
             <label data-video><input type="radio" name="model" value="live"><span><b>Personne, très rapide</b>Filmée d’assez près, en buste. <small id="size-live"></small></span></label>
@@ -110,6 +112,18 @@
           </div>
           <div class="sliders" data-sliders="ai"></div>
           <label class="check"><input id="clean" type="checkbox" checked> Nettoyer la couleur des contours</label>
+        </details>
+
+        <details open>
+          <summary>Retouches</summary>
+          <div class="brushes">
+            <button id="brush-erase" type="button" class="plain" aria-pressed="false">Enlever</button>
+            <button id="brush-keep" type="button" class="plain" aria-pressed="false">Garder</button>
+            <label>Taille <input id="brush-size" type="range" min="1" max="25" step="0.5" value="6"></label>
+            <button id="touch-undo" type="button" class="plain" disabled>Annuler le trait</button>
+            <button id="touch-clear" type="button" class="plain" disabled>Tout effacer</button>
+          </div>
+          <p class="note">Peignez sur l’image. <span data-video>Le trait reste à la même place pendant toute la vidéo.</span></p>
         </details>
 
         <details open>
