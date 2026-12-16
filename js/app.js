@@ -6,6 +6,7 @@ import { CropBox } from './crop.js';
 import { Pool } from './pool.js';
 import { MatteCache } from './cache.js';
 import { TouchLayer, needsTrack, trackStroke } from './touch.js';
+import { Selector, drawObjects, followObject, proposals } from './select.js';
 import { Zoom } from './zoom.js';
 
 const $ = (id) => document.getElementById(id);
@@ -107,13 +108,14 @@ function render() {
     // Pendant la lecture l'image est réduite, et les épaisseurs en pixels avec elle.
     const k = compositor.width / (cropping ? media.full.w : media.width);
     compositor.render({ ...settings, grow: settings.grow * k, feather: settings.feather * k }, picking || cropping ? 'original' : view);
+    drawGhost();
   });
 }
 
 const zoom = new Zoom({
   screen: document.querySelector('.screen'), scroller, canvas,
   size: () => media && (cropping ? { width: media.full.w, height: media.full.h } : media),
-  canPan: () => !brush && !picking && !cropping,
+  canPan: () => !brush && !picking && !selecting && !cropping,
   onChange: syncZoom,
 });
 function syncZoom() {
@@ -518,8 +520,7 @@ async function openClip(clip, { quiet = false } = {}) {
   $('change').hidden = false;
   main.dataset.state = 'ready';
   pool.setCurrent(clip);
-  setPicking(false);
-  setBrush(null);
+  dropTools();
   paintTouch();
   view = 'result';
   setRadio('view', view);
@@ -714,7 +715,7 @@ function toggleSound() {
 }
 
 const SHORTCUTS = {
-  c: () => $('crop-toggle').click(), e: () => $('brush-erase').click(), g: () => $('brush-keep').click(),
+  c: () => $('crop-toggle').click(), x: () => $('select-erase').click(), v: () => $('select-keep').click(), e: () => $('brush-erase').click(), g: () => $('brush-keep').click(),
   a: () => { view = view === 'original' ? 'result' : 'original'; setRadio('view', view); render(); },
   '+': () => zoom.by(1.25), '=': () => zoom.by(1.25), '-': () => zoom.by(1 / 1.25),
   '?': () => $('keys').showModal(),
@@ -740,7 +741,7 @@ addEventListener('keydown', (e) => {
     if (e.key === 'Enter') applyCrop(); else cancelCrop();
     return;
   }
-  if (e.key === 'Escape' && (picking || brush)) { setPicking(false); setBrush(null); return; }
+  if (e.key === 'Escape' && (picking || brush || selecting)) { dropTools(); return; }
   if (typing) return;
   // Par position : sur un clavier AZERTY, ces chiffres demandent Maj.
   const digit = { Digit0: () => zoom.reset(), Numpad0: () => zoom.reset(), Digit1: () => zoom.one(), Numpad1: () => zoom.one() }[e.code];
@@ -844,8 +845,7 @@ function openCrop() {
   if (!media || exporting) return;
   goTo('cut');
   media.video?.pause();
-  setPicking(false);
-  setBrush(null);
+  dropTools();
   cropping = true;
   zoom.scale = null;
   $('crop-toggle').setAttribute('aria-pressed', 'true');
@@ -929,15 +929,18 @@ let brush = null; // null | 'erase' | 'keep'
 let drawing = null; // trait en cours
 const touches = new TouchLayer();
 
+const isObject = (s) => s.kind === 'object';
+
 function paintTouch(time = media.video ? frameTime() : 0) {
-  const { full: { w, h }, crop, strokes } = media;
-  if (strokes.length) compositor.setTouch(touches.draw(strokes, w, h, time), crop ? [crop.x / w, crop.y / h, crop.w / w, crop.h / h] : [0, 0, 1, 1]);
-  else compositor.setTouch(null);
+  const { full: { w, h }, crop, strokes } = media, drawn = strokes.filter((s) => !isObject(s));
+  const part = crop ? [crop.x / w, crop.y / h, crop.w / w, crop.h / h] : [0, 0, 1, 1];
+  compositor.setTouch(drawn.length ? touches.draw(drawn, w, h, time) : null, part);
+  compositor.setObjects(drawObjects(strokes.filter(isObject), time));
   $('touch-undo').disabled = $('touch-clear').disabled = !strokes.length;
 }
 
 /** Met à jour les retouches qui bougent ; les autres sont déjà en place. */
-function touchAt(time) { if (media.strokes.some((s) => s.track)) paintTouch(time); }
+function touchAt(time) { if (media.strokes.some((s) => s.track || s.partial)) paintTouch(time); }
 
 let tracking = null; // { target, stroke, stop, done }
 function stopTracking() { tracking?.stop.abort(); tracking = null; $('track-note').textContent = ''; }
@@ -957,12 +960,21 @@ function trackAll() {
     for (let stroke; !signal.aborted && (stroke = waiting());) {
       job.stroke = stroke;
       try {
-        stroke.track = await trackStroke({
-          file: target.file, stroke, cut: target.cut, signal,
-          key: stroke.key, onProgress: (p) => { if (!signal.aborted) $('track-note').textContent = `Suivi du mouvement : ${Math.round(p * 100)} %`; },
-        }) ?? stroke.track;
+        const onProgress = (p) => {
+          if (signal.aborted) return;
+          const text = `Suivi du mouvement : ${Math.round(p * 100)} %`;
+          $('track-note').textContent = text;
+          if (exporting) setStatus(text, p);
+        };
+        const { file, cut } = target;
+        stroke.track = await (isObject(stroke)
+          ? followObject({ selector, file, object: stroke, cut, signal, onProgress, onUpdate: (track) => { stroke.partial = track; } })
+          : trackStroke({ file, stroke, cut, signal, key: stroke.key, onProgress })) ?? stroke.track;
+        delete stroke.partial;
         if (!stroke.track) stroke.failed = true;
       } catch (e) {
+        // Ce qui est déjà suivi servira de point de départ la prochaine fois.
+        if (stroke.partial) { stroke.track = stroke.partial; delete stroke.partial; }
         if (signal.aborted) return;
         console.warn('Suivi impossible', e);
         stroke.failed = true;
@@ -971,7 +983,7 @@ function trackAll() {
     }
     if (tracking === job) {
       tracking = null;
-      $('track-note').textContent = target.strokes.some((s) => s.failed) ? 'Un trait n’a pas pu être suivi : il reste fixe.' : '';
+      $('track-note').textContent = target.strokes.some((s) => s.failed) ? 'Une retouche n’a pas pu être suivie : elle reste fixe.' : '';
     }
   })();
   return job.done;
@@ -980,12 +992,13 @@ function trackAll() {
 function setBrush(type) {
   if (type && (exporting || !media)) return;
   if (type && cropping) applyCrop();
-  if (type && picking) setPicking(false);
+  if (type) { setPicking(false); setSelecting(null); }
   brush = type;
   for (const name of ['erase', 'keep']) $(`brush-${name}`).setAttribute('aria-pressed', String(brush === name));
   scroller.classList.toggle('brushing', !!brush);
   $('brush-cursor').hidden = true;
-  if (brush && view === 'original') { view = 'result'; setRadio('view', view); render(); }
+  if (brush && view === 'original') { view = 'result'; setRadio('view', view); }
+  render();
 }
 
 const imagePoint = (e) => {
@@ -1047,11 +1060,112 @@ document.querySelector('.screen').addEventListener('wheel', (e) => {
   moveCursor(e);
 }, { passive: false });
 
+/* ---------- Choix d'un objet au clic ---------- */
+
+const selector = new Selector();
+selector.onProgress = segmenter.onProgress;
+let selecting = null; // null | 'erase' | 'keep'
+let choice = null;    // { object, list, level } : dernier objet choisi, encore modifiable
+
+function setSelecting(type) {
+  if (type && (exporting || !media)) return;
+  if (type && cropping) applyCrop();
+  if (type) { setPicking(false); setBrush(null); media.video?.pause(); }
+  selecting = type;
+  for (const name of ['erase', 'keep']) $(`select-${name}`).setAttribute('aria-pressed', String(selecting === name));
+  scroller.classList.toggle('selecting', !!selecting);
+  if (selecting && view === 'original') { view = 'result'; setRadio('view', view); }
+  if (!selecting) setChoice(null);
+  render();
+}
+$('select-erase').onclick = () => setSelecting(selecting === 'erase' ? null : 'erase');
+$('select-keep').onclick = () => setSelecting(selecting === 'keep' ? null : 'keep');
+
+function dropTools() { setPicking(false); setBrush(null); setSelecting(null); }
+
+function setChoice(next) {
+  choice = next;
+  $('select-less').hidden = $('select-more').hidden = !next;
+  if (!next) return;
+  $('select-less').disabled = next.level === 0;
+  $('select-more').disabled = next.level === next.list.length - 1;
+}
+
+/** Met un objet dans les retouches, à la place de sa version précédente s'il y en a une. */
+function putObject(object, list, level) {
+  media.strokes = [...media.strokes.filter((s) => s !== choice?.object), object];
+  setChoice({ object, list, level });
+  paintTouch();
+  render();
+  flash(object);
+  commit();
+}
+
+/** Montre un instant ce qui vient d'être choisi : sans cela, garder un objet déjà visible ne se verrait pas. */
+function flash({ mask, type }) {
+  const el = $('flash'), { full: { w, h }, crop } = media, whole = new OffscreenCanvas(256, 256), ctx = whole.getContext('2d');
+  const image = ctx.createImageData(256, 256), px = new Uint32Array(image.data.buffer);
+  for (let i = 0; i < mask.length; i++) if (mask[i] > 0) px[i] = type === 'erase' ? 0xff4040ff : 0xff60e040;
+  ctx.putImageData(image, 0, 0);
+  const out = el.getContext('2d'), k = 256;
+  out.clearRect(0, 0, k, k);
+  const c = crop ?? { x: 0, y: 0, w, h };
+  out.drawImage(whole, (c.x / w) * k, (c.y / h) * k, (c.w / w) * k, (c.h / h) * k, 0, 0, k, k);
+  el.hidden = true;
+  void el.offsetWidth; // relance l'animation
+  el.hidden = false;
+}
+$('flash').onanimationend = () => { $('flash').hidden = true; };
+
+async function selectAt(e) {
+  const target = media, type = selecting, time = media.video ? frameTime() : 0, [x, y] = imagePoint(e);
+  media.video?.pause();
+  // Maj ou Alt : on précise l'objet précédent, s'il a été choisi sur cette même image.
+  const base = (e.shiftKey || e.altKey) && choice?.object.time === time ? choice.object : null;
+  if (!base) setChoice(null);
+  const points = [...base?.points ?? [], [x, y, e.altKey ? 0 : 1]];
+  setStatus('Recherche de l’objet…');
+  try {
+    stopTracking(); // il reprendra ensuite : le clic passe avant
+    const { list, best } = proposals(await selector.ask(media.whole ?? media.video, points, `${media.session} ${time}`));
+    if (media !== target || selecting !== type) return;
+    showError(list.length ? null : 'Aucun objet net à cet endroit. Cliquez plutôt au milieu de l’objet.');
+    if (!list.length) return;
+    const { full } = media;
+    putObject({ kind: 'object', type: base?.type ?? type, points, mask: list[best].data, aspect: full.w / full.h, time, follow: !!media.video }, list, best);
+  } catch (error) {
+    if (error.name === 'AbortError' || media !== target) return;
+    console.error(error);
+    showError(`Le choix au clic n’a pas fonctionné. Vérifiez votre connexion, ou utilisez le pinceau. Détail : ${error.message}`);
+  } finally {
+    if (media === target) { setStatus(null); trackAll(); }
+  }
+}
+
+/** Passe à la proposition voisine : une partie de l'objet, ou un ensemble plus large. */
+function resizeChoice(by) {
+  const { object, list, level } = choice, next = list[level + by];
+  if (next) putObject({ ...object, mask: next.data, track: undefined, partial: undefined, failed: undefined }, list, level + by);
+}
+$('select-less').onclick = () => resizeChoice(-1);
+$('select-more').onclick = () => resizeChoice(1);
+
+/** Original en transparence sous le résultat, pour viser ce qui a disparu. */
+function drawGhost() {
+  const el = $('ghost'), on = (selecting === 'keep' || brush === 'keep') && view === 'result' && !cropping && !(media.video && !media.video.paused);
+  el.hidden = !on;
+  if (!on) return;
+  const k = Math.min(1, 1280 / Math.max(media.width, media.height));
+  el.width = Math.round(media.width * k);
+  el.height = Math.round(media.height * k);
+  el.getContext('2d').drawImage(source(), 0, 0, el.width, el.height);
+}
+
 /* ---------- Pages ---------- */
 
 function goTo(page) {
   if (page === 'export' && cropping) applyCrop();
-  if (page === 'export') { setPicking(false); setBrush(null); }
+  if (page === 'export') dropTools();
   main.dataset.page = page;
   for (const b of document.querySelectorAll('[data-go]')) {
     if (b.dataset.go === page) b.setAttribute('aria-current', 'page');
@@ -1093,7 +1207,7 @@ function syncControls() {
 }
 
 function setPicking(on) {
-  if (on) setBrush(null);
+  if (on) { setBrush(null); setSelecting(null); }
   picking = on;
   $('dropper').setAttribute('aria-pressed', String(on));
   label('dropper', on ? 'Cliquez sur le fond…' : 'Prélever dans l’image');
@@ -1127,6 +1241,7 @@ $('reset').onclick = () => {
 };
 
 canvas.onclick = (e) => {
+  if (selecting && media && !exporting) { selectAt(e); return; }
   if (!picking || !media || cropping) return;
   const box = canvas.getBoundingClientRect();
   const x = ((e.clientX - box.left) / box.width) * media.width;
@@ -1272,7 +1387,7 @@ function setExporting(on) {
   $('export-controls').hidden = on;
   $('exporting').hidden = !on;
   for (const id of ['transport', 'timeline', 'change', 'crop-toggle', 'pool']) $(id).inert = on;
-  if (on) { media.video?.pause(); setPicking(false); setBrush(null); prepare(); }
+  if (on) { media.video?.pause(); dropTools(); prepare(); }
   setStatus(null);
 }
 
@@ -1446,6 +1561,7 @@ if (navigator.locks && navigator.storage?.getDirectory) clearScratch();
   const half = adapter?.features.has('shader-f16');
   $('size-precise').textContent = `Modèle de ${half ? 123 : 192} Mo à charger une fois.`
     + (adapter ? '' : ' Très lent sur ce navigateur, sans accélération graphique.');
+  $('size-select').textContent = `Modèle de ${half ? 30 : 41} Mo à charger une fois.`;
   $('size-live').textContent = 'Modèle de 0,5 Mo à charger une fois.';
   $('size-fast').textContent = `Modèle de ${adapter ? (half ? 13 : 26) : 7} Mo à charger une fois.`;
 })();

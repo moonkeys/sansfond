@@ -35,6 +35,10 @@
     <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
     <symbol id="i-undo" viewBox="0 0 24 24"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></symbol>
+    <symbol id="i-mouse-pointer-click" viewBox="0 0 24 24"><path d="M14 4.1 12 6"/><path d="m5.1 8-2.9-.8"/><path d="m6 12-1.9 2"/><path d="M7.2 2.2 8 5.1"/><path d="M9.037 9.69a.498.498 0 0 1 .653-.653l11 4.5a.5.5 0 0 1-.074.949l-4.349 1.041a1 1 0 0 0-.74.739l-1.04 4.35a.5.5 0 0 1-.95.074z"/></symbol>
+    <symbol id="i-scissors" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><path d="M8.12 8.12 12 12"/><path d="M20 4 8.12 15.88"/><circle cx="6" cy="18" r="3"/><path d="M14.8 14.8 20 20"/></symbol>
+    <symbol id="i-monitor-down" viewBox="0 0 24 24"><path d="M12 13V7"/><path d="m15 10-3 3-3-3"/><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M12 17v4"/><path d="M8 21h8"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
     <symbol id="i-image-plus" viewBox="0 0 24 24"><path d="M16 5h6"/><path d="M19 2v6"/><path d="M21 11.5V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7.5"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/><circle cx="9" cy="9" r="2"/></symbol>
   </svg>
 
@@ -92,7 +96,9 @@
         <div class="screen">
           <div id="scroller" class="scroller checker" tabindex="0" aria-label="Image en cours">
             <div class="picture">
+              <canvas id="ghost" class="ghost" hidden></canvas>
               <canvas id="canvas"></canvas>
+              <canvas id="flash" class="flash" width="256" height="256" hidden></canvas>
               <div id="brush-cursor" class="brush-cursor" hidden></div>
               <div id="crop" class="crop" hidden>
                 <div class="crop-frame" tabindex="0" role="group" aria-label="Cadre de recadrage. Flèches pour déplacer, Alt et flèches pour redimensionner.">
@@ -155,12 +161,24 @@
         </details>
 
         <details open>
+          <summary><svg class="ico" aria-hidden="true"><use href="#i-mouse-pointer-click"/></svg>Choisir au clic</summary>
+          <div class="brushes">
+            <button id="select-erase" type="button" class="plain" aria-pressed="false" title="Cliquer sur un objet pour l’enlever (X)"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg><span>Enlever</span></button>
+            <button id="select-keep" type="button" class="plain" aria-pressed="false" title="Cliquer sur un objet pour le garder (V)"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg><span>Garder</span></button>
+            <button id="select-less" type="button" class="plain" hidden><svg class="ico" aria-hidden="true"><use href="#i-minus"/></svg><span>Plus petit</span></button>
+            <button id="select-more" type="button" class="plain" hidden><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg><span>Plus grand</span></button>
+          </div>
+          <p class="note">Cliquez sur un objet de l’image. Maj + clic ajoute une partie, Alt + clic en retire une. <span data-video>L’objet est ensuite suivi dans tout le passage.</span></p>
+          <p class="note"><small id="size-select"></small></p>
+        </details>
+
+        <details open>
           <summary><svg class="ico" aria-hidden="true"><use href="#i-brush"/></svg>Retouches</summary>
           <div class="brushes">
             <button id="brush-erase" type="button" class="plain" aria-pressed="false" title="Pinceau pour enlever (E)"><svg class="ico" aria-hidden="true"><use href="#i-eraser"/></svg><span>Enlever</span></button>
             <button id="brush-keep" type="button" class="plain" aria-pressed="false" title="Pinceau pour garder (G)"><svg class="ico" aria-hidden="true"><use href="#i-brush"/></svg><span>Garder</span></button>
             <label>Taille <input id="brush-size" type="range" min="1" max="25" step="0.5" value="6"></label>
-            <button id="touch-undo" type="button" class="plain" disabled><svg class="ico" aria-hidden="true"><use href="#i-undo"/></svg><span>Dernier trait</span></button>
+            <button id="touch-undo" type="button" class="plain" disabled><svg class="ico" aria-hidden="true"><use href="#i-undo"/></svg><span>La dernière</span></button>
             <button id="touch-clear" type="button" class="plain" disabled><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg><span>Tout effacer</span></button>
           </div>
           <label class="check" data-video><input id="follow" type="checkbox" checked> Suivre le mouvement</label>
@@ -279,6 +297,8 @@
       </dl>
       <dl>
         <dt>Outils</dt>
+        <dd><span>Enlever un objet au clic</span><kbd>X</kbd></dd>
+        <dd><span>Garder un objet au clic</span><kbd>V</kbd></dd>
         <dd><span>Pinceau enlever</span><kbd>E</kbd></dd>
         <dd><span>Pinceau garder</span><kbd>G</kbd></dd>
         <dd><span>Taille du pinceau</span><kbd>Maj molette</kbd></dd>

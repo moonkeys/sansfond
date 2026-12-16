@@ -33,7 +33,7 @@ float keyAmount(vec2 c, vec2 key) {
 
 // 1. Alpha brut. Modes : 0 = couleur, 1 = IA, 2 = couleur dans l'écran vert et IA autour.
 const FRAG_ALPHA = `${COMMON}
-uniform sampler2D uSrc, uMatte, uTrust, uTouch, uPlate;
+uniform sampler2D uSrc, uMatte, uTrust, uTouch, uPlate, uObjects;
 uniform vec2 uPx;
 uniform int uMode;
 uniform vec2 uRange, uCut;
@@ -42,6 +42,8 @@ uniform vec4 uTouchRect;
 void main() {
   // Retouches au pinceau : rouge = enlever, vert = garder.
   vec2 touch = texture(uTouch, uTouchRect.xy + uv * uTouchRect.zw).rg;
+  // Objets choisis au clic, mêmes canaux ; leur contour sera recalé sur l'image.
+  vec2 object = texture(uObjects, uTouchRect.xy + uv * uTouchRect.zw).rg;
   float a = 1.0;
   if (uMode != 1) {
     // La couleur des vidéos et JPEG est souvent sous-échantillonnée : on lisse la teinte seule.
@@ -61,8 +63,11 @@ void main() {
   }
   if (uMode != 0) {
     float m = smoothstep(uCut.x, uCut.y, texture(uMatte, uv).r);
-    a *= uMode == 2 ? mix(m, 1.0, max(texture(uTrust, uv).r, touch.g)) : m;
+    a *= uMode == 2 ? mix(m, 1.0, max(max(texture(uTrust, uv).r, touch.g), object.g)) : max(m, object.g);
   }
+  // Sur fond vert, garder un objet ne doit pas ramener le vert qui l'entoure.
+  if (uMode == 0) a = max(a, smoothstep(0.7, 1.0, object.g));
+  a *= 1.0 - object.r;
   if (uMode != 2) a = max(a, touch.g);
   a *= 1.0 - touch.r;
   // Second canal : à quel point le pixel est hésitant.
@@ -193,7 +198,7 @@ void main() {
 }`;
 
 // Finesse du premier masque, en points sur le grand côté : en dessous, il faut regarder l'image.
-export const BAND = { ai: 240, chroma: 60 };
+export const BAND = { ai: 240, object: 120, chroma: 60 };
 const PASSES = 2;
 
 export class Compositor {
@@ -229,6 +234,7 @@ export class Compositor {
     this.trust = this.#texture();
     this.touch = this.#texture();
     this.plate = this.#texture();
+    this.objects = this.#texture();
     this.touchRect = [0, 0, 1, 1];
     this.targets = [];
     this.width = this.height = 0;
@@ -236,6 +242,7 @@ export class Compositor {
     this.setTrust(null);
     this.setTouch(null);
     this.setPlate(null);
+    this.setObjects(null);
   }
 
   #shader(type, code) {
@@ -318,6 +325,14 @@ export class Compositor {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, map.width, map.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, map.data);
   }
 
+  /** Objets choisis au clic : { data RGBA, width, height }, rouge et vert, sur toute l'image ; null : aucun. */
+  setObjects(map) {
+    const gl = this.gl;
+    this.hasObjects = !!map;
+    gl.bindTexture(gl.TEXTURE_2D, this.objects);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, map?.width ?? 1, map?.height ?? 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, map?.data ?? new Uint8Array(4));
+  }
+
   /** Retouches : canvas noir, rouge et vert, et la part [x, y, l, h] qui couvre l'image affichée. */
   setTouch(source, rect = [0, 0, 1, 1]) {
     const gl = this.gl;
@@ -368,7 +383,7 @@ export class Compositor {
 
     let [cur, next] = this.targets;
     const swap = () => { [cur, next] = [next, cur]; };
-    this.#pass(alpha, cur, { uSrc: this.src, uMatte: this.matte, uTrust: this.trust, uTouch: this.touch, uPlate: this.plate }, (u) => {
+    this.#pass(alpha, cur, { uSrc: this.src, uMatte: this.matte, uTrust: this.trust, uTouch: this.touch, uPlate: this.plate, uObjects: this.objects }, (u) => {
       gl.uniform1i(u.uMode, mode);
       gl.uniform2f(u.uRange, lo, hi);
       gl.uniform2f(u.uCut, Math.max(0, mid - half), Math.min(1, mid + half));
@@ -377,7 +392,7 @@ export class Compositor {
     });
     // Largeur de la zone hésitante, en niveaux de mipmap : un masque d'IA est bien plus flou que l'image.
     const keyed = mode !== 1, [front, back] = this.sure, long = Math.max(this.width, this.height);
-    const band = Math.max(1, Math.log2(long / (keyed ? BAND.chroma : BAND.ai)));
+    const band = Math.max(1, Math.log2(long / (keyed ? BAND.chroma : this.hasObjects ? BAND.object : BAND.ai)));
     const mips = (tex) => { gl.bindTexture(gl.TEXTURE_2D, tex); gl.generateMipmap(gl.TEXTURE_2D); };
     const neighbours = () => {
       mips(cur.tex);

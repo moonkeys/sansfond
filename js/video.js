@@ -80,14 +80,17 @@ function framePainter(area, width, height) {
   };
 }
 
-/** Images réduites d'une partie de la vidéo, dans l'ordre, pour les analyses. long : grand côté voulu. */
-export async function* smallFrames({ file, crop, start, end, long, signal }) {
+/** Images réduites d'une partie de la vidéo, dans l'ordre, pour les analyses. long : grand côté voulu ; every : écart minimal en secondes. */
+export async function* smallFrames({ file, crop, start, end, long, every = 0, signal }) {
   const { input, track, area } = await open(file, { crop });
   try {
     const k = Math.min(1, long / Math.max(area.w, area.h));
     const paint = framePainter(area, Math.max(2, Math.round(area.w * k)), Math.max(2, Math.round(area.h * k)));
+    let next = -Infinity;
     for await (const sample of new VideoSampleSink(track).samples(start, end)) {
       if (signal.aborted) { sample.close(); return; }
+      if (sample.timestamp < next) { sample.close(); continue; }
+      next = sample.timestamp + every - 0.002;
       const canvas = paint(sample), time = sample.timestamp;
       sample.close();
       yield { canvas, time };
