@@ -10,10 +10,41 @@
   <script type="module" src="js/app.js"></script>
 </head>
 <body>
+  <!-- Icônes Lucide, licence ISC -->
+  <svg hidden>
+    <symbol id="i-undo-2" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/></symbol>
+    <symbol id="i-redo-2" viewBox="0 0 24 24"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5A5.5 5.5 0 0 0 9.5 20H13"/></symbol>
+    <symbol id="i-crop" viewBox="0 0 24 24"><path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/></symbol>
+    <symbol id="i-zoom-in" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="11" x2="11" y1="8" y2="14"/><line x1="8" x2="14" y1="11" y2="11"/></symbol>
+    <symbol id="i-zoom-out" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="8" x2="14" y1="11" y2="11"/></symbol>
+    <symbol id="i-maximize" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></symbol>
+    <symbol id="i-keyboard" viewBox="0 0 24 24"><path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
+    <symbol id="i-pipette" viewBox="0 0 24 24"><path d="m2 22 1-1h3l9-9"/><path d="M3 21v-3l9-9"/><path d="m15 6 3.4-3.4a2.1 2.1 0 1 1 3 3L18 9l.4.4a2.1 2.1 0 1 1-3 3l-3.8-3.8a2.1 2.1 0 1 1 3-3l.4.4Z"/></symbol>
+    <symbol id="i-eraser" viewBox="0 0 24 24"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></symbol>
+    <symbol id="i-brush" viewBox="0 0 24 24"><path d="m9.06 11.9 8.07-8.06a2.85 2.85 0 1 1 4.03 4.03l-8.06 8.08"/><path d="M7.07 14.94c-1.66 0-3 1.35-3 3.02 0 1.33-2.5 1.52-2 2.02 1.08 1.1 2.49 2.02 4 2.02 2.2 0 4-1.8 4-4.04a3.01 3.01 0 0 0-3-3.02z"/></symbol>
+    <symbol id="i-trash-2" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></symbol>
+    <symbol id="i-wand-sparkles" viewBox="0 0 24 24"><path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72"/><path d="m14 7 3 3"/><path d="M5 6v4"/><path d="M19 14v4"/><path d="M10 2v2"/><path d="M7 8H3"/><path d="M21 16h-4"/><path d="M11 3H9"/></symbol>
+    <symbol id="i-palette" viewBox="0 0 24 24"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></symbol>
+    <symbol id="i-user-round" viewBox="0 0 24 24"><circle cx="12" cy="8" r="5"/><path d="M20 21a8 8 0 0 0-16 0"/></symbol>
+    <symbol id="i-circle-dashed" viewBox="0 0 24 24"><path d="M10.1 2.182a10 10 0 0 1 3.8 0"/><path d="M13.9 21.818a10 10 0 0 1-3.8 0"/><path d="M17.609 3.721a10 10 0 0 1 2.69 2.7"/><path d="M2.182 13.9a10 10 0 0 1 0-3.8"/><path d="M20.279 17.609a10 10 0 0 1-2.7 2.69"/><path d="M21.818 10.1a10 10 0 0 1 0 3.8"/><path d="M3.721 6.391a10 10 0 0 1 2.7-2.69"/><path d="M6.391 20.279a10 10 0 0 1-2.69-2.7"/></symbol>
+    <symbol id="i-copy-check" viewBox="0 0 24 24"><path d="m12 15 2 2 4-4"/><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></symbol>
+    <symbol id="i-files" viewBox="0 0 24 24"><path d="M20 7h-3a2 2 0 0 1-2-2V2"/><path d="M9 18a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h7l4 4v10a2 2 0 0 1-2 2Z"/><path d="M3 7.6v12.8A1.6 1.6 0 0 0 4.6 22h9.8"/></symbol>
+    <symbol id="i-rotate-ccw" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+    <symbol id="i-undo" viewBox="0 0 24 24"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></symbol>
+    <symbol id="i-image-plus" viewBox="0 0 24 24"><path d="M16 5h6"/><path d="M19 2v6"/><path d="M21 11.5V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7.5"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/><circle cx="9" cy="9" r="2"/></symbol>
+  </svg>
+
   <header class="top">
     <h1>Sansfond</h1>
     <p id="filename">Vos fichiers restent sur votre appareil.</p>
-    <button id="change" class="plain" hidden>Ajouter des fichiers</button>
+    <div class="top-end">
+      <button id="help" class="plain icon" aria-label="Raccourcis clavier" title="Raccourcis clavier (?)"><svg class="ico" aria-hidden="true"><use href="#i-keyboard"/></svg></button>
+      <button id="change" class="plain" aria-label="Ajouter des fichiers" title="Ajouter des fichiers" hidden><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg><span>Ajouter des fichiers</span></button>
+    </div>
   </header>
 
   <input id="file" type="file" accept="image/*,video/*,.mkv,.mov" multiple hidden>
@@ -28,7 +59,7 @@
       <div id="drop" class="drop">
         <h2>Enlevez le fond de vos photos et vidéos</h2>
         <p>Avec un fond vert, ou sans&nbsp;: le site reconnaît votre image et choisit la bonne méthode.</p>
-        <button id="pick" class="primary">Choisir des fichiers</button>
+        <button id="pick" class="primary"><svg class="ico" aria-hidden="true"><use href="#i-image-plus"/></svg><span>Choisir des fichiers</span></button>
         <p class="hint">Un seul ou plusieurs à la fois. Vous pouvez aussi les déposer ici, ou coller une image.</p>
       </div>
 
@@ -45,9 +76,18 @@
             <label title="Blanc"><input type="radio" name="back" value="#ffffff" aria-label="Blanc"><span style="background:#fff"></span></label>
             <label title="Magenta"><input type="radio" name="back" value="#d6007a" aria-label="Magenta"><span style="background:#d6007a"></span></label>
           </div>
+          <div class="group" role="group" aria-label="Historique">
+            <button id="undo" class="plain icon" aria-label="Annuler" title="Annuler (Ctrl+Z)" disabled><svg class="ico" aria-hidden="true"><use href="#i-undo-2"/></svg></button>
+            <button id="redo" class="plain icon" aria-label="Rétablir" title="Rétablir (Ctrl+Maj+Z)" disabled><svg class="ico" aria-hidden="true"><use href="#i-redo-2"/></svg></button>
+          </div>
           <output id="dims" class="dims"></output>
-          <button id="crop-toggle" class="plain" aria-pressed="false">Recadrer</button>
-          <button id="zoom" class="plain" aria-pressed="false" title="Afficher les pixels à leur taille réelle">Taille réelle</button>
+          <button id="crop-toggle" class="plain" aria-pressed="false" title="Recadrer (C)"><svg class="ico" aria-hidden="true"><use href="#i-crop"/></svg><span>Recadrer</span></button>
+          <div class="group" role="group" aria-label="Zoom">
+            <button id="zoom-out" class="plain icon" aria-label="Dézoomer" title="Dézoomer (−)"><svg class="ico" aria-hidden="true"><use href="#i-zoom-out"/></svg></button>
+            <button id="zoom-one" class="plain" aria-label="Zoom, afficher à 100 %" title="Afficher à 100 % (1)">100 %</button>
+            <button id="zoom-in" class="plain icon" aria-label="Zoomer" title="Zoomer (+), ou molette sur l’image"><svg class="ico" aria-hidden="true"><use href="#i-zoom-in"/></svg></button>
+            <button id="zoom-fit" class="plain icon" aria-label="Ajuster à la fenêtre" title="Ajuster à la fenêtre (0)"><svg class="ico" aria-hidden="true"><use href="#i-maximize"/></svg></button>
+          </div>
         </div>
         <div class="screen">
           <div id="scroller" class="scroller checker" tabindex="0" aria-label="Image en cours">
@@ -75,7 +115,7 @@
             <button id="play" aria-label="Lire" title="Lire ou mettre en pause (Espace)"><svg viewBox="0 0 16 16" aria-hidden="true" class="i-play"><path d="M4 2.5v11L13.5 8z"/></svg><svg viewBox="0 0 16 16" aria-hidden="true" class="i-pause"><path d="M4 3h3v10H4zM9 3h3v10H9z"/></svg></button>
             <button id="next" aria-label="Image suivante" title="Image suivante (→)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3v10l7-5z"/></svg></button>
             <button id="go-end" aria-label="Aller à la fin du passage" title="Fin du passage (Fin)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11 3h2v10h-2zM3 3v10l7-5z"/></svg></button>
-            <button id="sound" aria-pressed="false" aria-label="Son" title="Activer ou couper le son"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 6v4h3l4 3V3L5 6zM11 5.2v1.6a1.6 1.6 0 0 1 0 2.4v1.6a3.3 3.3 0 0 0 0-5.6z"/></svg></button>
+            <button id="sound" aria-pressed="false" aria-label="Son" title="Activer ou couper le son (M)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 6v4h3l4 3V3L5 6zM11 5.2v1.6a1.6 1.6 0 0 1 0 2.4v1.6a3.3 3.3 0 0 0 0-5.6z"/></svg></button>
           </div>
           <output id="total" class="tc" aria-label="Durée du passage"></output>
         </div>
@@ -85,7 +125,7 @@
     <form id="panel" class="panel" aria-label="Inspecteur">
       <fieldset id="controls" data-page="cut">
         <details open>
-          <summary>Méthode</summary>
+          <summary><svg class="ico" aria-hidden="true"><use href="#i-wand-sparkles"/></svg>Méthode</summary>
           <div class="seg wide" role="radiogroup" aria-label="Méthode">
             <label><input type="radio" name="mode" value="chroma"><span>Fond vert</span></label>
             <label title="Écran vert qui ne remplit pas l’image : la couleur décide dedans, l’IA autour"><input type="radio" name="mode" value="mix"><span>Vert + IA</span></label>
@@ -95,16 +135,16 @@
         </details>
 
         <details open data-mode="chroma mix">
-          <summary>Couleur à enlever</summary>
+          <summary><svg class="ico" aria-hidden="true"><use href="#i-palette"/></svg>Couleur à enlever</summary>
           <div class="key">
             <input id="key" type="color" value="#00b140" aria-label="Couleur à enlever">
-            <button id="dropper" type="button" class="plain" aria-pressed="false">Prélever dans l’image</button>
+            <button id="dropper" type="button" class="plain" aria-pressed="false"><svg class="ico" aria-hidden="true"><use href="#i-pipette"/></svg><span>Prélever dans l’image</span></button>
           </div>
           <div class="sliders" data-sliders="chroma"></div>
         </details>
 
         <details open data-mode="ai mix">
-          <summary>Sujet</summary>
+          <summary><svg class="ico" aria-hidden="true"><use href="#i-user-round"/></svg>Sujet</summary>
           <div class="choices">
             <label data-video><input type="radio" name="model" value="live"><span><b>Personne, très rapide</b>Filmée d’assez près, en buste. <small id="size-live"></small></span></label>
             <label><input type="radio" name="model" value="fast"><span><b>Personnes, plus fin</b>Cheveux, personnes en pied. <small id="size-fast"></small></span></label>
@@ -115,20 +155,22 @@
         </details>
 
         <details open>
-          <summary>Retouches</summary>
+          <summary><svg class="ico" aria-hidden="true"><use href="#i-brush"/></svg>Retouches</summary>
           <div class="brushes">
-            <button id="brush-erase" type="button" class="plain" aria-pressed="false">Enlever</button>
-            <button id="brush-keep" type="button" class="plain" aria-pressed="false">Garder</button>
+            <button id="brush-erase" type="button" class="plain" aria-pressed="false" title="Pinceau pour enlever (E)"><svg class="ico" aria-hidden="true"><use href="#i-eraser"/></svg><span>Enlever</span></button>
+            <button id="brush-keep" type="button" class="plain" aria-pressed="false" title="Pinceau pour garder (G)"><svg class="ico" aria-hidden="true"><use href="#i-brush"/></svg><span>Garder</span></button>
             <label>Taille <input id="brush-size" type="range" min="1" max="25" step="0.5" value="6"></label>
-            <button id="touch-undo" type="button" class="plain" disabled>Annuler le trait</button>
-            <button id="touch-clear" type="button" class="plain" disabled>Tout effacer</button>
+            <button id="touch-undo" type="button" class="plain" disabled><svg class="ico" aria-hidden="true"><use href="#i-undo"/></svg><span>Dernier trait</span></button>
+            <button id="touch-clear" type="button" class="plain" disabled><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg><span>Tout effacer</span></button>
           </div>
-          <p class="note">Peignez sur l’image. <span data-video>Le trait reste à la même place pendant toute la vidéo.</span></p>
+          <label class="check" data-video><input id="follow" type="checkbox" checked> Suivre le mouvement</label>
+          <p class="note">Peignez sur l’image. <span data-video>La zone suit ce qui bouge et disparaît si le trou se referme. Si elle décroche, repassez un trait sur l’image concernée.</span></p>
+          <p id="track-note" class="note" role="status"></p>
         </details>
 
         <details open>
-          <summary>Recadrage</summary>
-          <button id="crop-open" type="button" class="plain">Recadrer l’image</button>
+          <summary><svg class="ico" aria-hidden="true"><use href="#i-crop"/></svg>Recadrage</summary>
+          <button id="crop-open" type="button" class="plain"><svg class="ico" aria-hidden="true"><use href="#i-crop"/></svg><span>Recadrer l’image</span></button>
           <div id="crop-tools" class="crop-tools" hidden>
             <select id="ratio" aria-label="Format du cadre">
               <option value="">Format libre</option>
@@ -138,21 +180,21 @@
               <option value="1:1">1:1, carré</option>
               <option value="4:5">4:5, portrait</option>
             </select>
-            <button id="crop-apply" type="button" class="primary">Appliquer</button>
-            <button id="crop-cancel" type="button" class="plain">Annuler</button>
+            <button id="crop-apply" type="button" class="primary"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg><span>Appliquer</span></button>
+            <button id="crop-cancel" type="button" class="plain"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg><span>Annuler</span></button>
           </div>
-          <button id="crop-clear" type="button" class="plain" hidden>Retirer le recadrage</button>
+          <button id="crop-clear" type="button" class="plain" hidden><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg><span>Retirer le recadrage</span></button>
         </details>
 
         <details open>
-          <summary>Contour</summary>
+          <summary><svg class="ico" aria-hidden="true"><use href="#i-circle-dashed"/></svg>Contour</summary>
           <div class="sliders" data-sliders="edge"></div>
-          <button id="reset" type="button" class="plain">Rétablir les réglages</button>
+          <button id="reset" type="button" class="plain"><svg class="ico" aria-hidden="true"><use href="#i-rotate-ccw"/></svg><span>Rétablir les réglages</span></button>
         </details>
 
         <details open id="share" hidden>
-          <summary>Autres fichiers</summary>
-          <button id="apply-all" type="button" class="plain"></button>
+          <summary><svg class="ico" aria-hidden="true"><use href="#i-files"/></svg>Autres fichiers</summary>
+          <button id="apply-all" type="button" class="plain"><svg class="ico" aria-hidden="true"><use href="#i-copy-check"/></svg><span></span></button>
           <p id="apply-note" class="note" role="status"></p>
         </details>
       </fieldset>
@@ -164,14 +206,19 @@
           <p id="format-note" class="note"></p>
           <label id="scale-row">Définition <select id="scale"></select></label>
           <dl id="summary"></dl>
-          <button id="export-all" type="button" class="primary" hidden></button>
+          <button id="export-all" type="button" class="primary" hidden><svg class="ico" aria-hidden="true"><use href="#i-files"/></svg><span></span></button>
           <p id="batch-note" class="note" hidden></p>
-          <button id="export" type="button" class="primary">Télécharger</button>
+          <button id="export" type="button" class="primary"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg><span>Télécharger</span></button>
         </fieldset>
+        <div id="report" class="report" role="alert" hidden>
+          <h3 id="report-title"></h3>
+          <ul></ul>
+          <button id="retry" type="button" class="plain" hidden><svg class="ico" aria-hidden="true"><use href="#i-rotate-ccw"/></svg><span>Réessayer les échecs</span></button>
+        </div>
         <div id="exporting" hidden>
           <progress id="export-bar" max="1" value="0" aria-label="Progression de l’export"></progress>
           <p id="export-text" class="note"></p>
-          <button id="cancel" type="button" class="plain">Annuler l’export</button>
+          <button id="cancel" type="button" class="plain"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg><span>Annuler l’export</span></button>
         </div>
       </div>
       <p id="message" class="message" role="alert" hidden></p>
@@ -183,20 +230,25 @@
         <button id="end-here" class="plain" title="Couper après cette image (O)">Finir ici <kbd>O</kbd></button>
         <output id="cut-text"></output>
         <button id="cut-all" class="plain">Vidéo entière</button>
+        <div class="group" role="group" aria-label="Zoom de la timeline">
+          <button id="tl-out" class="plain icon" aria-label="Dézoomer la timeline" title="Dézoomer (Ctrl+molette)"><svg class="ico" aria-hidden="true"><use href="#i-zoom-out"/></svg></button>
+          <button id="tl-in" class="plain icon" aria-label="Zoomer la timeline" title="Zoomer (Ctrl+molette)"><svg class="ico" aria-hidden="true"><use href="#i-zoom-in"/></svg></button>
+        </div>
       </div>
       <div class="tl-body">
         <div class="tl-names" aria-hidden="true"><span></span><span>V1</span><span>A1</span></div>
-        <div class="lane" data-tl="lane">
+        <div class="tl-scroll" data-tl="scroll"><div class="lane" data-tl="lane">
           <canvas class="ruler" data-tl="ruler"></canvas>
           <canvas class="clip video" data-tl="video"></canvas>
           <div class="clip audio"><canvas data-tl="audio"></canvas><span class="silent">Pas de son</span></div>
           <div class="cut-off" data-tl="before"></div>
           <div class="cut-off after" data-tl="after"></div>
+          <canvas class="cache" data-tl="cache"></canvas>
           <div class="range" data-tl="range"></div>
           <div class="edge start" data-tl="start" data-edge="start" role="slider" tabindex="0" aria-label="Début du passage"></div>
           <div class="edge end" data-tl="end" data-edge="end" role="slider" tabindex="0" aria-label="Fin du passage"></div>
           <div class="head" data-tl="head" role="slider" tabindex="0" aria-label="Tête de lecture"></div>
-        </div>
+        </div></div>
       </div>
     </section>
 
@@ -205,5 +257,42 @@
       <button data-go="export"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7 2h2v5h3l-4 4-4-4h3zM2 11h2v1.5h8V11h2v3H2z"/></svg>Exporter</button>
     </nav>
   </main>
+
+  <dialog id="keys" aria-labelledby="keys-title">
+    <form method="dialog">
+      <h2 id="keys-title">Raccourcis clavier</h2>
+      <button class="plain icon" aria-label="Fermer"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>
+    </form>
+    <div class="shortcuts">
+      <dl>
+        <dt>Historique</dt>
+        <dd><span>Annuler</span><kbd>Ctrl Z</kbd></dd>
+        <dd><span>Rétablir</span><kbd>Ctrl Maj Z</kbd></dd>
+        <dt>Image</dt>
+        <dd><span>Zoomer à l’endroit du curseur</span><kbd>Molette</kbd></dd>
+        <dd><span>Se déplacer dans l’image</span><kbd>Glisser</kbd></dd>
+        <dd><span>Se déplacer avec le pinceau actif</span><kbd>Clic molette</kbd></dd>
+        <dd><span>Zoomer, dézoomer</span><kbd>+ −</kbd></dd>
+        <dd><span>Ajuster à la fenêtre</span><kbd>0</kbd></dd>
+        <dd><span>Afficher à 100 %</span><kbd>1</kbd></dd>
+        <dd><span>Original ou résultat</span><kbd>A</kbd></dd>
+      </dl>
+      <dl>
+        <dt>Outils</dt>
+        <dd><span>Pinceau enlever</span><kbd>E</kbd></dd>
+        <dd><span>Pinceau garder</span><kbd>G</kbd></dd>
+        <dd><span>Taille du pinceau</span><kbd>Maj molette</kbd></dd>
+        <dd><span>Recadrer, puis appliquer</span><kbd>C</kbd></dd>
+        <dd><span>Quitter l’outil</span><kbd>Échap</kbd></dd>
+        <dt>Vidéo</dt>
+        <dd><span>Lire ou mettre en pause</span><kbd>Espace</kbd></dd>
+        <dd><span>Image précédente, suivante</span><kbd>← →</kbd></dd>
+        <dd><span>Commencer, finir ici</span><kbd>I O</kbd></dd>
+        <dd><span>Début, fin du passage</span><kbd>Origine Fin</kbd></dd>
+        <dd><span>Son</span><kbd>M</kbd></dd>
+        <dd><span>Zoomer la timeline</span><kbd>Ctrl molette</kbd></dd>
+      </dl>
+    </div>
+  </dialog>
 </body>
 </html>

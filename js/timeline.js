@@ -20,8 +20,13 @@ export class Timeline {
   /** onSeek(t) ; onCut('start' | 'end', t) */
   constructor(root, { onSeek, onCut }) {
     const q = (name) => root.querySelector(`[data-tl="${name}"]`);
-    this.el = Object.fromEntries(['lane', 'ruler', 'video', 'audio', 'before', 'after', 'range', 'start', 'end', 'head'].map((n) => [n, q(n)]));
+    this.el = Object.fromEntries(['lane', 'ruler', 'video', 'audio', 'before', 'after', 'range', 'start', 'end', 'head', 'cache', 'scroll'].map((n) => [n, q(n)]));
     this.root = root;
+    this.el.scroll.addEventListener('wheel', (e) => {
+      if (!e.ctrlKey && !e.altKey) return;
+      e.preventDefault();
+      this.setZoom(this.zoom * Math.exp(-clamp(e.deltaY, -120, 120) * 0.003), e.clientX);
+    }, { passive: false });
 
     const timeAt = (e) => {
       const box = this.el.lane.getBoundingClientRect();
@@ -66,6 +71,8 @@ export class Timeline {
     this.#peaks = null;
     Object.assign(this.#state, state);
     this.root.dataset.audio = 'unknown';
+    this.setZoom(1);
+    this.setCache([]);
     this.update({});
     this.draw();
   }
@@ -87,6 +94,35 @@ export class Timeline {
       el.setAttribute('aria-valuetext', timecode(t, s.fps));
     }
     if ('fps' in changes) this.#drawRuler();
+    if ('time' in changes && this.zoom > 1) this.#reveal();
+  }
+
+  /** Agrandit la timeline autour de la position x de l'écran, ou de la tête de lecture. */
+  zoom = 1;
+  setZoom(zoom, x) {
+    const { scroll, lane, head } = this.el, max = Math.max(1, 12000 / scroll.clientWidth);
+    const from = lane.getBoundingClientRect();
+    x ??= head.getBoundingClientRect().left;
+    const u = clamp((x - from.left) / from.width, 0, 1);
+    this.zoom = clamp(zoom, 1, max);
+    lane.style.width = this.zoom === 1 ? '' : `${this.zoom * 100}%`;
+    const to = lane.getBoundingClientRect();
+    scroll.scrollLeft += to.left + u * to.width - x;
+  }
+
+  /** Garde la tête de lecture visible quand la timeline est agrandie. */
+  #reveal() {
+    const { scroll, head } = this.el, view = scroll.getBoundingClientRect(), x = head.getBoundingClientRect().left - view.left;
+    if (x < 0 || x > view.width - 10) scroll.scrollLeft += x - view.width * 0.1;
+  }
+
+  /** Trait fin au-dessus du clip : images déjà calculées. */
+  setCache(times) {
+    const c = this.#context(this.el.cache);
+    if (!c) return;
+    const { ctx, w, h } = c, { duration, fps } = this.#state, wide = w / duration / fps;
+    ctx.fillStyle = getComputedStyle(this.el.cache).color;
+    for (const t of times) ctx.fillRect((t / duration) * w, 0, wide * 1.3 + 0.5, h);
   }
 
   get thumbCount() {

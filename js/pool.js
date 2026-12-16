@@ -50,6 +50,7 @@ export class Pool {
     row.dataset.state = clip.state ?? '';
     const text = row.querySelector('span');
     text.textContent = LABELS[clip.state] ?? (clip.detail || (clip.kind === 'video' ? 'Vidéo' : 'Photo'));
+    if (clip.state === 'error' && clip.error) text.textContent = `Échec : ${clip.error}`;
     text.title = clip.state === 'error' ? clip.error ?? '' : '';
   }
 

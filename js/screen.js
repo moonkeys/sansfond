@@ -67,6 +67,17 @@ let ctx = null;
 const chroma = (r, g, b) => [-0.1146 * r - 0.3854 * g + 0.5 * b, 0.5 * r - 0.4542 * g - 0.0458 * b];
 const luma = (r, g, b) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
 
+/** Renvoie un test : cette couleur est-elle celle du fond, éclairé ou à l'ombre ? */
+export function isGreen(key) {
+  const [ku, kv] = chroma(...key), len = Math.hypot(ku, kv) || 1, lk = luma(...key);
+  return (r, g, b) => {
+    const [u, v] = chroma(r, g, b);
+    const s = ((u * ku + v * kv) / len - Math.abs(u * kv - v * ku) / len * 0.8) / len;
+    // À l'ombre, le même tissu est moins coloré.
+    return s > 0.12 && s * Math.min(2.5, Math.max(1, lk / Math.max(1, luma(r, g, b)))) > 0.35;
+  };
+}
+
 /** Enveloppe convexe de points triés par y puis x. */
 function hull(points) {
   const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
@@ -93,15 +104,8 @@ export function trustMap(source, w, h, key, matte) {
   const px = pixels(ctx, source, cw, ch);
   const out = { data: new Uint8Array(n), width: cw, height: ch };
 
-  const ck = chroma(...key), len = Math.hypot(...ck) || 1, lk = luma(...key);
-  const green = new Uint8Array(n);
-  for (let i = 0; i < n; i++) {
-    const r = px[i * 4], g = px[i * 4 + 1], b = px[i * 4 + 2], c = chroma(r, g, b);
-    const along = (c[0] * ck[0] + c[1] * ck[1]) / len, across = Math.abs(c[0] * ck[1] - c[1] * ck[0]) / len;
-    const s = (along - across * 0.8) / len;
-    // À l'ombre, le même tissu est moins coloré.
-    if (s > 0.12 && s * Math.min(2.5, Math.max(1, lk / Math.max(1, luma(r, g, b)))) > 0.35) green[i] = 1;
-  }
+  const test = isGreen(key), green = new Uint8Array(n);
+  for (let i = 0; i < n; i++) if (test(px[i * 4], px[i * 4 + 1], px[i * 4 + 2])) green[i] = 1;
 
   // Grandes taches vertes seulement : une plante dans la pièce ne doit pas étirer la zone.
   const label = new Int32Array(n), stack = new Int32Array(n), sizes = [0];

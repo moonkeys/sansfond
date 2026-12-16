@@ -4,10 +4,15 @@ import { Segmenter, steady } from './segmenter.js';
 import { Timeline, timecode } from './timeline.js';
 import { CropBox } from './crop.js';
 import { Pool } from './pool.js';
+import { MatteCache } from './cache.js';
+import { TouchLayer, needsTrack, trackStroke } from './touch.js';
+import { Zoom } from './zoom.js';
 
 const $ = (id) => document.getElementById(id);
 const main = $('main'), panel = $('panel'), canvas = $('canvas'), scroller = $('scroller');
 const radios = (name) => [...document.querySelectorAll(`input[name="${name}"]`)];
+/** Change le texte d'un bouton sans toucher à son icône. */
+const label = (id, text) => { $(id).querySelector('span').textContent = text; };
 const setRadio = (name, value) => radios(name).forEach((r) => { r.checked = r.value === value; });
 
 const DEFAULTS = {
@@ -46,8 +51,9 @@ const FORMATS = {
     ['webp', 'WebP transparent', 'Plus léger, idéal pour un site web.'],
   ],
   video: [
-    ['webm', 'WebM transparent', 'Pour le web et OBS, avec le son. Safari n’affiche pas cette transparence.'],
-    ['png-seq', 'Séquence PNG (ZIP)', 'Pour Premiere, After Effects, DaVinci ou Final Cut. Sans le son, fichier volumineux.'],
+    ['webm', 'WebM transparent', 'Pour le web et OBS : léger, avec le son. Safari n’affiche pas cette transparence.'],
+    ['prores', 'ProRes 4444 (MOV)', 'Le meilleur choix pour le montage : DaVinci Resolve, Premiere, Final Cut, After Effects. Avec le son, qualité maximale, fichiers très lourds.'],
+    ['png-seq', 'Séquence PNG (ZIP)', 'Une image par fichier, lisible partout. Sans le son, fichier volumineux.'],
   ],
 };
 
@@ -64,7 +70,6 @@ let detectedKey = null;
 let exporting = null;  // AbortController pendant un export
 let picking = false;
 let matted = null;     // { bitmap, model, matte } : dernier masque calculé pour une photo
-let realSize = false;
 let cropping = false;
 let reading = null;    // AbortController de la lecture des vignettes et du son
 
@@ -98,44 +103,83 @@ function render() {
   requestAnimationFrame(() => {
     renderQueued = false;
     // La pipette se fait sur l'original, sinon la couleur à prélever est déjà invisible.
-    if (media && !exporting) compositor.render(settings, picking || cropping ? 'original' : view);
+    if (!media || exporting) return;
+    // Pendant la lecture l'image est réduite, et les épaisseurs en pixels avec elle.
+    const k = compositor.width / (cropping ? media.full.w : media.width);
+    compositor.render({ ...settings, grow: settings.grow * k, feather: settings.feather * k }, picking || cropping ? 'original' : view);
   });
 }
 
+const zoom = new Zoom({
+  screen: document.querySelector('.screen'), scroller, canvas,
+  size: () => media && (cropping ? { width: media.full.w, height: media.full.h } : media),
+  canPan: () => !brush && !picking && !cropping,
+  onChange: syncZoom,
+});
+function syncZoom() {
+  $('zoom-one').textContent = `${zoom.percent} %`;
+  $('zoom-fit').disabled = zoom.scale === null;
+}
 function layout() {
   if (!media) return;
-  const { width, height } = cropping ? { width: media.full.w, height: media.full.h } : media;
-  let k = 1 / (devicePixelRatio || 1);
-  if (!realSize) {
-    const box = document.querySelector('.screen');
-    k = Math.min((box.clientWidth - 24) / width, (box.clientHeight - 24) / height, 1);
-  }
-  canvas.style.width = `${Math.max(1, width * k)}px`;
-  canvas.style.height = `${Math.max(1, height * k)}px`;
-  scroller.classList.toggle('real', realSize);
+  zoom.layout();
+  syncZoom();
 }
 new ResizeObserver(layout).observe(document.querySelector('.screen'));
+$('zoom-in').onclick = () => zoom.by(1.5);
+$('zoom-out').onclick = () => zoom.by(1 / 1.5);
+$('zoom-fit').onclick = () => zoom.reset();
+$('zoom-one').onclick = () => zoom.one();
 
 /** L'image courante, réduite à la zone gardée. */
-function source() {
+function source(k = 1) {
   if (media.bitmap) return media.bitmap;
   if (!media.crop) return media.video;
-  const { x, y, w, h } = media.crop;
-  if (media.cropped?.width !== w || media.cropped?.height !== h) media.cropped = new OffscreenCanvas(w, h);
-  media.cropped.getContext('2d').drawImage(media.video, x, y, w, h, 0, 0, w, h);
+  const { x, y, w, h } = media.crop, cw = Math.round(w * k), ch = Math.round(h * k);
+  if (media.cropped?.width !== cw || media.cropped?.height !== ch) media.cropped = new OffscreenCanvas(cw, ch);
+  media.cropped.getContext('2d').drawImage(media.video, x, y, w, h, 0, 0, cw, ch);
   return media.cropped;
+}
+
+/** Instant de l'image affichée : celui annoncé par le navigateur s'il est à jour, sinon la position de lecture. */
+function frameTime() {
+  const { currentTime: now } = media.video, { shown, fps } = media;
+  return shown !== undefined && now >= shown - 0.002 && now < shown + 1 / fps ? shown : now;
 }
 
 /* ---------- Traitement IA ---------- */
 
 let aiBusy = false, aiDirty = false;
 
-/** Donne le masque au rendu et, en mode combiné, repère où la couleur doit l'emporter. */
-function applyMatte({ mode, key }, frame, matte) {
-  compositor.setMatte(matte);
-  compositor.setTrust(mode === 'mix' ? trustMap(frame, frame.width, frame.height, key, matte) : null);
+const cache = new MatteCache();
+let session = 0; // change à chaque fichier ouvert
+const cacheTag = (model = settings.model) => [media.session, model, ...Object.values(media.crop ?? {})].join();
+
+/** Zones où la couleur l'emporte sur l'IA, gardées avec le masque tant que la couleur ne change pas. */
+function trustOf({ mode, key }, frame, w, h, matte, entry) {
+  if (mode !== 'mix') return null;
+  const k = key.join();
+  if (entry?.trustKey === k) return entry.trust;
+  const trust = trustMap(frame, w, h, key, matte);
+  if (entry) Object.assign(entry, { trust, trustKey: k });
+  return trust;
 }
 
+/** Donne le masque au rendu et, en mode combiné, repère où la couleur doit l'emporter. */
+function applyMatte(look, frame, w, h, matte, entry) {
+  compositor.setMatte(matte);
+  compositor.setTrust(trustOf(look, frame, w, h, matte, entry));
+}
+
+function aiFailed(target, e) {
+  console.error(e);
+  setStatus(null);
+  aiDirty = false;
+  target.video?.pause();
+  showError('Le détourage automatique n’a pas fonctionné. Vérifiez votre connexion, ou choisissez un modèle plus léger. Détail : ' + e.message);
+}
+
+/** Détoure l'image affichée, à l'arrêt ou pour une photo. */
 async function refreshAI() {
   if (!media || settings.mode === 'chroma' || exporting || cropping) return;
   if (aiBusy) { aiDirty = true; return; }
@@ -143,50 +187,145 @@ async function refreshAI() {
   const target = media, { crop } = media, model = settings.model;
   let frame = null;
   try {
-    const playing = target.video && !target.video.paused;
-    if (!playing) setStatus('Détourage en cours…');
+    let matte, entry = null, time = 0;
+    if (target.video) {
+      cache.use(cacheTag());
+      time = frameTime();
+      entry = cache.get(time, time === target.shown ? undefined : 1 / target.fps);
+      matte = entry?.matte;
+    } else if (matted?.bitmap === target.bitmap && matted.model === model) ({ matte } = matted);
+    if (!matte) setStatus('Détourage en cours…');
     // On fige l'image analysée pour que le masque tombe toujours sur la bonne image.
     frame = target.bitmap ?? await createImageBitmap(source());
-    const known = target.bitmap && matted?.bitmap === target.bitmap && matted.model === model;
-    const matte = known ? matted.matte : await segmenter.run(frame, frame.width, frame.height, model, !!target.video);
-    if (target.bitmap) matted = { bitmap: target.bitmap, model, matte };
-    if (media === target && settings.mode !== 'chroma' && settings.model === model && media.crop === crop && !exporting && !cropping) {
+    if (!matte) {
+      const tag = cache.tag, exact = time === target.shown;
+      matte = await segmenter.run(frame, frame.width, frame.height, model, !!target.video);
+      if (target.bitmap) matted = { bitmap: target.bitmap, model, matte };
+      else if (exact && cache.tag === tag) entry = cache.set(time, matte, false);
+    }
+    if (media === target && settings.mode !== 'chroma' && settings.model === model && media.crop === crop && !exporting && !cropping && !(target.video && !target.video.paused)) {
       compositor.setSource(frame, frame.width, frame.height);
-      applyMatte(settings, frame, matte);
+      applyMatte(settings, frame, frame.width, frame.height, matte, entry);
+      if (target.video) touchAt(time);
       render();
     }
     if (media === target) { setStatus(null); showError(null); }
   } catch (e) {
-    if (e.name === 'AbortError') {
-      aiDirty = true; // relance avec les nouveaux réglages, si l'IA est toujours choisie
-    } else if (media === target) {
-      console.error(e);
-      setStatus(null);
-      aiDirty = false;
-      target.video?.pause();
-      showError('Le détourage automatique n’a pas fonctionné. Vérifiez votre connexion, ou choisissez un modèle plus léger. Détail : ' + e.message);
-    }
+    if (e.name === 'AbortError') aiDirty = true; // relance avec les nouveaux réglages, si l'IA est toujours choisie
+    else if (media === target) aiFailed(target, e);
   } finally {
     if (frame && target.video) frame.close();
     aiBusy = false;
     const again = aiDirty || media !== target;
     aiDirty = false;
-    if (again || (media?.video && !media.video.paused)) refreshAI();
+    if (again) refreshAI(); else prepare();
   }
+}
+
+/* ---------- Lecture fluide ---------- */
+
+/** Inutile de calculer plus de pixels que l'écran n'en montre. */
+const previewScale = () => Math.min(1, (canvas.clientWidth * (devicePixelRatio || 1)) / media.width, (zoom.scale === null ? 1280 : 1920) / Math.max(media.width, media.height));
+
+let flying = 0, order = 0, shownOrder = 0;
+
+/** Affiche l'image en cours de lecture. Deux calculs d'avance au plus, pour ne jamais faire attendre l'IA. */
+async function playFrame(time) {
+  const target = media, { video } = media, k = previewScale(), turn = ++order;
+  const w = Math.max(2, Math.round(media.width * k)), h = Math.max(2, Math.round(media.height * k));
+  const show = (frame, matte, entry) => {
+    shownOrder = turn;
+    compositor.setSource(frame, w, h);
+    if (matte) applyMatte(settings, frame, w, h, matte, entry);
+    touchAt(time);
+    render();
+  };
+  if (settings.mode === 'chroma') { show(source(k)); return; }
+  cache.use(cacheTag());
+  const hit = cache.get(time);
+  if (hit) { show(source(k), hit.matte, hit); return; }
+  if (flying > 1) return;
+  flying++;
+  const { tag } = cache;
+  let frame = null;
+  try {
+    frame = await createImageBitmap(source(k), { resizeWidth: w, resizeHeight: h, resizeQuality: 'medium' });
+    const matte = await segmenter.run(frame, w, h, settings.model, true);
+    if (media !== target || cache.tag !== tag) return;
+    const entry = cache.set(time, matte, false);
+    setStatus(null);
+    if (!video.paused && turn > shownOrder && settings.mode !== 'chroma' && !exporting && !cropping) show(frame, matte, entry);
+  } catch (e) {
+    if (e.name !== 'AbortError' && media === target) aiFailed(target, e);
+  } finally {
+    frame?.close();
+    flying--;
+  }
+}
+
+let preparing = null, prepareTimer = 0;
+
+/** À l'arrêt, détoure d'avance le passage : la lecture devient fluide et l'export n'a plus à le refaire. */
+function prepare() {
+  clearTimeout(prepareTimer);
+  preparing?.abort();
+  preparing = null;
+  // Le modèle le plus précis est trop lourd pour tourner sans qu'on le demande.
+  if (!media?.video || !media.video.paused || exporting || cropping || settings.mode === 'chroma' || settings.model === 'precise') return;
+  prepareTimer = setTimeout(async () => {
+    const { signal } = preparing = new AbortController();
+    const target = media, look = { mode: settings.mode, key: settings.key }, { model } = settings;
+    const { file, crop, cut: { start, end } } = target;
+    cache.use(cacheTag());
+    const goal = [cache.tag, start, end, look.mode === 'mix' && look.key].join();
+    if (target.prepared === goal) return;
+    const from = Math.min(Math.max(start, target.video.currentTime), end);
+    let drawn = 0;
+    try {
+      const { smallFrames } = await import('./video.js');
+      for (const [a, b] of [[from, end], [start, from]]) {
+        if (b - a < 0.002) continue;
+        let previous = null;
+        for await (const { canvas: frame, time } of smallFrames({ file, crop, start: a, end: b, long: model === 'live' ? 512 : 1024, signal })) {
+          let entry = cache.get(time);
+          if (!entry?.final) {
+            const matte = steady(await segmenter.run(frame, frame.width, frame.height, model, true), previous);
+            if (signal.aborted) return;
+            entry = cache.set(time, matte, true);
+          }
+          trustOf(look, frame, frame.width, frame.height, entry.matte, entry);
+          previous = entry.matte;
+          if (performance.now() - drawn > 300) { drawn = performance.now(); timeline.setCache(cache.times); }
+          if (cache.full) return;
+        }
+        if (signal.aborted) return;
+      }
+      target.prepared = goal;
+    } catch (e) {
+      // Sans ce calcul d'avance, tout marche encore, simplement moins vite.
+      if (!signal.aborted && e.name !== 'AbortError') console.warn('Calcul d’avance impossible', e);
+    } finally {
+      if (media === target) timeline.setCache(cache.times);
+    }
+  }, 600);
 }
 
 /** À appeler dès que l'image source ou la méthode change. */
 function refresh() {
   if (!media || exporting) return;
+  prepare();
   if (cropping) {
     setStatus(null);
     compositor.setSource(media.whole ?? media.video, media.full.w, media.full.h);
     render();
     return;
   }
+  if (media.video && !media.video.paused) return; // la lecture s'en charge
   if (settings.mode !== 'chroma') { refreshAI(); return; }
   setStatus(null);
+  timeline.setCache([]);
   compositor.setSource(source(), media.width, media.height);
+  if (media.video) touchAt(frameTime());
   render();
 }
 
@@ -222,7 +361,10 @@ async function readVideo(file) {
   try {
     await new Promise((resolve, reject) => {
       video.onloadeddata = resolve;
-      video.onerror = () => reject(new Error('Ce navigateur ne sait pas lire cette vidéo. Convertissez-la en MP4 H.264.'));
+      video.onerror = async () => {
+        const gone = await file.slice(0, 1).arrayBuffer().then(() => null, (e) => e);
+        reject(new Error(gone ? explain(gone) : 'Ce navigateur ne sait pas lire cette vidéo. Convertissez-la en MP4 H.264.'));
+      };
       video.src = url;
     });
     if (!video.videoWidth) throw new Error('Ce fichier ne contient pas d’image.');
@@ -254,7 +396,7 @@ async function addFiles(files) {
     else document.querySelector('.drop .hint').textContent = text;
   };
   if (!compositor) {
-    try { compositor = new Compositor(canvas); } catch (e) {
+    try { compositor = new Compositor(canvas); compositor.onRestore = () => { if (media) { paintTouch(); refresh(); } }; } catch (e) {
       console.error(e);
       complain('Votre navigateur ne propose pas WebGL 2, nécessaire au détourage. Essayez une version récente de Chrome, Edge ou Firefox.');
       return;
@@ -343,7 +485,7 @@ async function openClip(clip, { quiet = false } = {}) {
   if (cropping) closeCrop();
   const { look, crop = null, ratio, fps = 25, cut = next.cut, strokes = [] } = clip.saved ?? {};
   const full = { w: next.width, h: next.height };
-  media = { ...next, clip, file: clip.file, name: clip.name, full, crop, ratio, fps, cut, strokes, bitmap };
+  media = { ...next, session: ++session, clip, file: clip.file, name: clip.name, full, crop, ratio, fps, cut, strokes, bitmap };
   $('filename').textContent = clip.file.name || 'Image collée';
 
   const screen = detectScreen(next.whole ?? media.video, full.w, full.h);
@@ -375,15 +517,18 @@ async function openClip(clip, { quiet = false } = {}) {
   paintTouch();
   view = 'result';
   setRadio('view', view);
-  realSize = false;
-  $('zoom').setAttribute('aria-pressed', 'false');
+  zoom.scale = null;
   compositor.setMatte(null);
   compositor.setSource(source(), media.width, media.height);
   syncControls();
   syncSize();
   syncPool();
   if (media.video) bindVideo(media.video, quiet);
+  media.mark = snapshot();
+  syncHistory();
+  stopTracking();
   if (quiet) return null;
+  trackAll();
   refresh();
   // Pendant le premier calcul IA, on montre l'original plutôt qu'une zone vide.
   if (settings.mode !== 'chroma') render();
@@ -401,11 +546,11 @@ function syncPool() {
   $('export-all').hidden = $('batch-note').hidden = !many;
   $('export').classList.toggle('primary', !many);
   $('export').classList.toggle('plain', many);
-  $('export-all').textContent = `Exporter les ${clips.length} fichiers`;
+  label('export-all', `Exporter les ${clips.length} fichiers`);
   const groups = ['video', 'image'].map((kind) => {
     const n = clips.filter((c) => c.kind === kind).length;
-    const label = FORMATS[kind].find(([v]) => v === output[kind])[1];
-    return n && `${plural(n, kind === 'video' ? 'vidéo' : 'photo')} en ${label}`;
+    const format = FORMATS[kind].find(([v]) => v === output[kind])[1];
+    return n && `${plural(n, kind === 'video' ? 'vidéo' : 'photo')} en ${format}`;
   }).filter(Boolean);
   $('batch-note').textContent = `${groups.join(', ')}. ` + ('showDirectoryPicker' in window
     ? 'Le navigateur vous demande d’abord un dossier : créez-en un, par exemple dans Téléchargements.'
@@ -413,7 +558,7 @@ function syncPool() {
   if (media) {
     const others = clips.filter((c) => c !== media.clip && c.kind === media.kind).length;
     $('share').hidden = !others;
-    $('apply-all').textContent = media.kind === 'video' ? 'Appliquer à toutes les vidéos' : 'Appliquer à toutes les photos';
+    label('apply-all', media.kind === 'video' ? 'Appliquer à toutes les vidéos' : 'Appliquer à toutes les photos');
     $('apply-note').textContent = 'Copie la méthode et les réglages, pas le passage ni le recadrage.';
     syncSummary();
   }
@@ -486,14 +631,15 @@ function syncCut() {
 
 function bindVideo(video, quiet) {
   const current = media;
-  const onFrame = () => {
+  const onFrame = (_, info) => {
     if (media !== current) return;
-    const { start, end } = media.cut;
-    if (!video.paused) {
+    const { start, end } = media.cut, before = media.shown;
+    media.shown = info?.mediaTime ?? video.currentTime;
+    if (exporting || cropping) { /* rien à montrer */ } else if (!video.paused) {
       updateTime();
       if (!video.seeking && end < video.duration && video.currentTime >= end - 0.02) video.currentTime = start;
-      else if (settings.mode === 'chroma') refresh();
-    }
+      else playFrame(media.shown);
+    } else if (media.shown !== before) refresh();
     schedule();
   };
   const schedule = () => (video.requestVideoFrameCallback ? video.requestVideoFrameCallback(onFrame) : requestAnimationFrame(onFrame));
@@ -550,16 +696,38 @@ $('go-start').onclick = goStart;
 $('go-end').onclick = goEnd;
 $('start-here').onclick = startHere;
 $('end-here').onclick = endHere;
+$('tl-in').onclick = () => timeline.setZoom(timeline.zoom * 1.6);
+$('tl-out').onclick = () => timeline.setZoom(timeline.zoom / 1.6);
 $('cut-all').onclick = () => setCut({ start: 0, end: media.video.duration });
-$('sound').onclick = () => {
+$('sound').onclick = toggleSound;
+function toggleSound() {
   const v = media?.video;
   if (!v) return;
   v.muted = !v.muted;
   $('sound').setAttribute('aria-pressed', String(!v.muted));
+}
+
+const SHORTCUTS = {
+  c: () => $('crop-toggle').click(), e: () => $('brush-erase').click(), g: () => $('brush-keep').click(),
+  a: () => { view = view === 'original' ? 'result' : 'original'; setRadio('view', view); render(); },
+  '+': () => zoom.by(1.25), '=': () => zoom.by(1.25), '-': () => zoom.by(1 / 1.25),
+  '?': () => $('keys').showModal(),
+};
+const VIDEO_SHORTCUTS = {
+  ' ': togglePlay, i: startHere, o: endHere, m: toggleSound, ArrowLeft: () => step(-1), ArrowRight: () => step(1), Home: goStart, End: goEnd,
 };
 
 addEventListener('keydown', (e) => {
-  if (!media || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (!media || exporting || $('keys').open) return;
+  const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  const typing = e.target.closest('input[type="number"], select');
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && (key === 'z' || key === 'y')) {
+    if (typing?.matches('input')) return; // le champ a son propre historique
+    e.preventDefault();
+    if (key === 'y' || e.shiftKey) redo(); else undo();
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (cropping && (e.key === 'Enter' || e.key === 'Escape')) {
     if (e.target.closest('button, select')) return;
     e.preventDefault();
@@ -567,12 +735,12 @@ addEventListener('keydown', (e) => {
     return;
   }
   if (e.key === 'Escape' && (picking || brush)) { setPicking(false); setBrush(null); return; }
-  if (!media.video || exporting || e.target.closest('input[type="number"], select')) return;
-  const act = {
-    ' ': togglePlay, i: startHere, o: endHere, ArrowLeft: () => step(-1), ArrowRight: () => step(1), Home: goStart, End: goEnd,
-  }[e.key.length === 1 ? e.key.toLowerCase() : e.key];
+  if (typing) return;
+  // Par position : sur un clavier AZERTY, ces chiffres demandent Maj.
+  const digit = { Digit0: () => zoom.reset(), Numpad0: () => zoom.reset(), Digit1: () => zoom.one(), Numpad1: () => zoom.one() }[e.code];
+  const act = SHORTCUTS[key] ?? digit ?? (media.video && !cropping ? VIDEO_SHORTCUTS[key] : null);
   // Un champ ou un bouton atteint au clavier garde ses propres touches.
-  if (!act || (!/^[io]$/i.test(e.key) && e.target.closest('input, button, summary'))) return;
+  if (!act || (/^( |Arrow|Home|End)/.test(key) && e.target.closest('input, button, summary'))) return;
   e.preventDefault();
   act();
 });
@@ -580,6 +748,71 @@ addEventListener('keydown', (e) => {
 addEventListener('click', (e) => {
   if (e.detail > 0) e.target.closest('button, summary, input[type="radio"], input[type="range"], input[type="checkbox"]')?.blur();
 });
+
+/* ---------- Historique ---------- */
+
+/** Tout ce que Ctrl+Z sait rétablir. Les listes et objets ne sont jamais modifiés sur place. */
+const snapshot = () => ({ look: { ...settings }, cut: media.cut, crop: media.crop, ratio: media.ratio, strokes: [...media.strokes] });
+const same = (a, b) => JSON.stringify([a.look, a.cut, a.crop]) === JSON.stringify([b.look, b.cut, b.crop])
+  && a.strokes.length === b.strokes.length && a.strokes.every((s, i) => s === b.strokes[i]);
+
+function syncHistory() {
+  const { past = [], future = [] } = media.clip;
+  $('undo').disabled = !past.length;
+  $('redo').disabled = !future.length;
+}
+
+/** Note une étape si quelque chose a changé depuis la précédente. */
+function commit() {
+  if (!media?.mark || exporting || cropping || drawing) return;
+  const now = snapshot();
+  if (same(now, media.mark)) return;
+  const { clip } = media;
+  clip.past = [...(clip.past ?? []).slice(-99), media.mark];
+  clip.future = [];
+  media.mark = now;
+  syncHistory();
+  trackAll();
+}
+// Chaque geste terminé peut avoir changé quelque chose : clic, relâchement, champ validé, touche.
+for (const type of ['click', 'change', 'pointerup', 'pointercancel', 'dblclick', 'keyup']) {
+  addEventListener(type, (e) => { if (type !== 'keyup' || !e.target.matches?.('input[type="number"]')) setTimeout(commit, 0); });
+}
+
+async function restore(state) {
+  const target = media, { crop } = media;
+  const redoAI = settings.mode !== state.look.mode || settings.model !== state.look.model;
+  media.mark = state;
+  Object.assign(settings, state.look);
+  if (redoAI && aiBusy) segmenter.cancel();
+  Object.assign(media, { strokes: [...state.strokes], ratio: state.ratio, cut: state.cut });
+  showError(null);
+  syncControls();
+  syncHistory();
+  if (media.video) syncCut();
+  if (JSON.stringify(crop) !== JSON.stringify(state.crop)) await setCrop(state.crop);
+  if (media !== target) return;
+  paintTouch();
+  refresh();
+  render();
+  trackAll();
+}
+
+function travel(from, to) {
+  if (!media || exporting || drawing) return;
+  if (cropping) { cancelCrop(); return; }
+  commit();
+  const { clip, mark } = media, steps = clip[from] ?? [];
+  if (!steps.length) return;
+  clip[from] = steps.slice(0, -1);
+  clip[to] = [...(clip[to] ?? []), mark];
+  restore(steps.at(-1));
+}
+const undo = () => travel('past', 'future'), redo = () => travel('future', 'past');
+$('undo').onclick = undo;
+$('redo').onclick = redo;
+$('help').onclick = () => $('keys').showModal();
+$('keys').onclick = (e) => { if (e.target === $('keys')) $('keys').close(); };
 
 /* ---------- Recadrage ---------- */
 
@@ -595,7 +828,7 @@ function syncSize() {
     ...[1080, 720, 480].filter((s) => s < short).map((s) => new Option(`${s}p, plus léger`, s)),
   );
   $('scale').value = output.height && output.height < short ? output.height : 0;
-  $('crop-open').textContent = media.crop ? 'Modifier le recadrage' : 'Recadrer l’image';
+  label('crop-open', media.crop ? 'Modifier le recadrage' : 'Recadrer l’image');
   $('crop-clear').hidden = !media.crop;
   layout();
   syncSummary();
@@ -608,8 +841,9 @@ function openCrop() {
   setPicking(false);
   setBrush(null);
   cropping = true;
+  zoom.scale = null;
   $('crop-toggle').setAttribute('aria-pressed', 'true');
-  $('crop-toggle').textContent = 'Appliquer';
+  label('crop-toggle', 'Appliquer');
   if (aiBusy) segmenter.cancel();
   $('crop').hidden = $('crop-tools').hidden = false;
   $('crop-open').hidden = $('crop-clear').hidden = true;
@@ -635,7 +869,7 @@ function ratioOf(value) {
 function closeCrop() {
   cropping = false;
   $('crop-toggle').setAttribute('aria-pressed', 'false');
-  $('crop-toggle').textContent = 'Recadrer';
+  label('crop-toggle', 'Recadrer');
   $('crop').hidden = $('crop-tools').hidden = true;
   $('crop-open').hidden = false;
 }
@@ -655,6 +889,7 @@ async function setCrop(rect) {
   media.height = crop?.h ?? h;
   closeCrop();
   showKept();
+  commit();
 }
 
 /** Affiche la zone gardée ; en attendant le nouveau masque, on la montre telle quelle. */
@@ -682,30 +917,58 @@ $('ratio').onchange = (e) => cropBox.setRatio(ratioOf(e.target.value));
 
 /* ---------- Retouches au pinceau ---------- */
 
-// Traits en coordonnées de l'image entière (0 à 1) : ils survivent au recadrage et à la réduction.
+// Traits { type, size, points, follow, time, track } en coordonnées de l'image entière (0 à 1) :
+// ils survivent au recadrage et à la réduction.
 let brush = null; // null | 'erase' | 'keep'
-const touchCtx = document.createElement('canvas').getContext('2d');
+let drawing = null; // trait en cours
+const touches = new TouchLayer();
 
-function paintTouch() {
+function paintTouch(time = media.video ? frameTime() : 0) {
   const { full: { w, h }, crop, strokes } = media;
-  if (strokes.length) {
-    const c = touchCtx.canvas, k = 768 / Math.max(w, h);
-    c.width = Math.max(1, Math.round(w * k));
-    c.height = Math.max(1, Math.round(h * k));
-    touchCtx.fillRect(0, 0, c.width, c.height);
-    touchCtx.lineCap = touchCtx.lineJoin = 'round';
-    for (const s of strokes) {
-      touchCtx.strokeStyle = s.type === 'erase' ? '#f00' : '#0f0';
-      touchCtx.lineWidth = s.size * 768;
-      touchCtx.beginPath();
-      s.points.forEach(([x, y], i) => touchCtx[i ? 'lineTo' : 'moveTo'](x * c.width, y * c.height));
-      // Un simple clic pose un point.
-      if (s.points.length === 1) touchCtx.lineTo(s.points[0][0] * c.width + 0.01, s.points[0][1] * c.height);
-      touchCtx.stroke();
-    }
-    compositor.setTouch(c, crop ? [crop.x / w, crop.y / h, crop.w / w, crop.h / h] : [0, 0, 1, 1]);
-  } else compositor.setTouch(null);
+  if (strokes.length) compositor.setTouch(touches.draw(strokes, w, h, time), crop ? [crop.x / w, crop.y / h, crop.w / w, crop.h / h] : [0, 0, 1, 1]);
+  else compositor.setTouch(null);
   $('touch-undo').disabled = $('touch-clear').disabled = !strokes.length;
+}
+
+/** Met à jour les retouches qui bougent ; les autres sont déjà en place. */
+function touchAt(time) { if (media.strokes.some((s) => s.track)) paintTouch(time); }
+
+let tracking = null; // { target, stroke, stop, done }
+function stopTracking() { tracking?.stop.abort(); tracking = null; $('track-note').textContent = ''; }
+
+/** Suit, l'un après l'autre, les traits qui ne couvrent pas encore tout le passage. */
+function trackAll() {
+  if (!media?.video) return Promise.resolve();
+  if (tracking) {
+    const { target, stroke, done } = tracking;
+    if (target === media && (!stroke || media.strokes.includes(stroke))) return done;
+    stopTracking();
+  }
+  const target = media, waiting = () => target.strokes.find((s) => needsTrack(s, target.cut));
+  if (!waiting()) return Promise.resolve();
+  const job = tracking = { target, stroke: null, stop: new AbortController() }, { signal } = job.stop;
+  job.done = (async () => {
+    for (let stroke; !signal.aborted && (stroke = waiting());) {
+      job.stroke = stroke;
+      try {
+        stroke.track = await trackStroke({
+          file: target.file, stroke, cut: target.cut, signal,
+          key: stroke.key, onProgress: (p) => { if (!signal.aborted) $('track-note').textContent = `Suivi du mouvement : ${Math.round(p * 100)} %`; },
+        }) ?? stroke.track;
+        if (!stroke.track) stroke.failed = true;
+      } catch (e) {
+        if (signal.aborted) return;
+        console.warn('Suivi impossible', e);
+        stroke.failed = true;
+      }
+      if (media === target && !exporting && !signal.aborted) { paintTouch(); render(); }
+    }
+    if (tracking === job) {
+      tracking = null;
+      $('track-note').textContent = target.strokes.some((s) => s.failed) ? 'Un trait n’a pas pu être suivi : il reste fixe.' : '';
+    }
+  })();
+  return job.done;
 }
 
 function setBrush(type) {
@@ -732,6 +995,11 @@ canvas.addEventListener('pointerdown', (e) => {
   if (!brush || e.button || !media || exporting) return;
   e.preventDefault();
   const target = media, stroke = { type: brush, size: brushSize(), points: [imagePoint(e)] };
+  if (media.video) {
+    media.video.pause();
+    Object.assign(stroke, { follow: $('follow').checked, time: frameTime(), key: settings.mode === 'ai' ? detectedKey : settings.key });
+  }
+  drawing = stroke;
   media.strokes.push(stroke);
   canvas.setPointerCapture(e.pointerId);
   const draw = () => { paintTouch(); render(); };
@@ -744,6 +1012,7 @@ canvas.addEventListener('pointerdown', (e) => {
     canvas.removeEventListener('pointermove', move);
     canvas.removeEventListener('pointerup', stop);
     canvas.removeEventListener('pointercancel', stop);
+    drawing = null;
   };
   canvas.addEventListener('pointermove', move);
   canvas.addEventListener('pointerup', stop);
@@ -751,18 +1020,26 @@ canvas.addEventListener('pointerdown', (e) => {
   draw();
 });
 // Cercle à la taille du pinceau.
-canvas.addEventListener('pointermove', (e) => {
+canvas.addEventListener('pointermove', moveCursor);
+function moveCursor(e) {
   if (!brush || !media) return;
   const box = canvas.getBoundingClientRect(), dot = $('brush-cursor');
   const d = brushSize() * Math.max(media.full.w, media.full.h) * (box.width / media.width);
   Object.assign(dot.style, { width: `${d}px`, height: `${d}px`, left: `${e.clientX - box.left}px`, top: `${e.clientY - box.top}px` });
   dot.hidden = false;
-});
+}
 canvas.addEventListener('pointerleave', () => { $('brush-cursor').hidden = true; });
 $('brush-erase').onclick = () => setBrush(brush === 'erase' ? null : 'erase');
 $('brush-keep').onclick = () => setBrush(brush === 'keep' ? null : 'keep');
-$('touch-undo').onclick = () => { media.strokes.pop(); paintTouch(); render(); };
+$('touch-undo').onclick = () => { media.strokes = media.strokes.slice(0, -1); paintTouch(); render(); };
 $('touch-clear').onclick = () => { media.strokes = []; paintTouch(); render(); };
+// Maj + molette : taille du pinceau.
+document.querySelector('.screen').addEventListener('wheel', (e) => {
+  if (!brush || !e.shiftKey) return;
+  e.preventDefault();
+  $('brush-size').value = brushSize() * 100 * ((e.deltaY || e.deltaX) < 0 ? 1.12 : 1 / 1.12);
+  moveCursor(e);
+}, { passive: false });
 
 /* ---------- Pages ---------- */
 
@@ -783,12 +1060,12 @@ const hex = (rgb) => '#' + rgb.map((v) => Math.round(v).toString(16).padStart(2,
 
 for (const [group, list] of Object.entries(SLIDERS)) {
   const host = document.querySelector(`[data-sliders="${group}"]`);
-  for (const [name, label, min, max, step, hint] of list) {
+  for (const [name, text, min, max, step, hint] of list) {
     const row = document.createElement('div');
     row.title = `${hint}. Double-clic sur le nom pour rétablir.`;
     const limits = `min="${min}" max="${max}" step="${step}"`;
-    row.innerHTML = `<label for="s-${name}">${label}</label><input id="s-${name}" type="range" name="${name}" ${limits}>`
-      + `<input type="number" aria-label="${label}, valeur" ${limits}>`;
+    row.innerHTML = `<label for="s-${name}">${text}</label><input id="s-${name}" type="range" name="${name}" ${limits}>`
+      + `<input type="number" aria-label="${text}, valeur" ${limits}>`;
     const [range, number] = row.querySelectorAll('input');
     const set = (v) => { settings[name] = v; range.value = v; render(); };
     range.oninput = () => { set(+range.value); number.value = range.value; };
@@ -813,7 +1090,7 @@ function setPicking(on) {
   if (on) setBrush(null);
   picking = on;
   $('dropper').setAttribute('aria-pressed', String(on));
-  $('dropper').textContent = on ? 'Cliquez sur le fond…' : 'Prélever dans l’image';
+  label('dropper', on ? 'Cliquez sur le fond…' : 'Prélever dans l’image');
   scroller.classList.toggle('picking', on);
   render();
 }
@@ -841,11 +1118,6 @@ $('reset').onclick = () => {
   Object.assign(settings, defaultsFor(media, model), { mode });
   syncControls();
   refresh();
-};
-$('zoom').onclick = () => {
-  realSize = !realSize;
-  $('zoom').setAttribute('aria-pressed', String(realSize));
-  layout();
 };
 
 canvas.onclick = (e) => {
@@ -884,17 +1156,20 @@ function scaleOf(m) {
 $('format').onchange = () => { output[media.kind] = $('format').value; updateFormatNote(); syncPool(); };
 $('scale').onchange = () => { output.height = +$('scale').value; syncSummary(); };
 
+const weight = (n) => (n < 1e9 ? `${Math.max(1, Math.round(n / 1e6))} Mo` : `${(n / 1e9).toFixed(1).replace('.', ',')} Go`);
+
 function syncSummary() {
   const k = scaleOf(media), even = (v) => (k < 1 ? Math.round((v * k) / 2) * 2 : v);
   const rows = [['Image', `${size(even(media.width), even(media.height))} px`]];
-  let label = 'Télécharger l’image';
+  let action = 'Télécharger l’image';
   if (media.video) {
     const length = media.cut.end - media.cut.start;
     rows.unshift(['Durée', seconds(length)]);
     rows.push(['Images', `${Math.round(length * media.fps)} à ${String(media.fps).replace('.', ',')} i/s`]);
-    label = `Télécharger ${seconds(length)} de vidéo`;
+    action = `Télécharger ${seconds(length)} de vidéo`;
+    if (output.video === 'prores') rows.push(['Poids', `jusqu’à ${weight(even(media.width) * even(media.height) * length * media.fps * 0.7)}`]);
   }
-  $('export').textContent = pool.clips.length > 1 ? 'Télécharger ce fichier seulement' : label;
+  label('export', pool.clips.length > 1 ? 'Télécharger ce fichier seulement' : action);
   $('summary').replaceChildren(...rows.flatMap((row) => row.map((text, i) => {
     const el = document.createElement(i ? 'dd' : 'dt');
     el.textContent = text;
@@ -939,7 +1214,7 @@ async function makeImage(type, signal) {
     }
     setStatus(null);
     signal.throwIfAborted();
-    applyMatte(settings, bitmap, matted.matte);
+    applyMatte(settings, bitmap, media.width, media.height, matted.matte);
   }
   compositor.setSource(media.bitmap, media.width, media.height);
   compositor.render(settings, 'result');
@@ -948,26 +1223,40 @@ async function makeImage(type, signal) {
   return { blob, ext: type };
 }
 
-async function makeVideo(type, signal, onProgress) {
+async function makeVideo(type, signal, onProgress, safe) {
   const { file, name, cut, crop } = media;
   const scale = scaleOf(media);
   const frozen = { ...settings, grow: settings.grow * scale, feather: settings.feather * scale };
+  if (media.strokes.some((s) => needsTrack(s, cut))) {
+    setStatus('Suivi des retouches…');
+    const stop = () => stopTracking();
+    signal.addEventListener('abort', stop, { once: true });
+    await trackAll();
+    signal.removeEventListener('abort', stop);
+    signal.throwIfAborted();
+    setStatus(null);
+  }
+  paintTouch(cut.start);
+  const ready = cache.tag === cacheTag(), { fps } = media;
   let previous = null;
-  const renderFrame = async (frame) => {
+  const renderFrame = async (frame, time) => {
     signal.throwIfAborted();
     if (frozen.mode !== 'chroma') {
-      const first = !previous;
-      previous = steady(await segmenter.run(frame, frame.width, frame.height, frozen.model, true), previous);
+      const first = !previous, known = ready ? cache.get(time, 0.5 / fps) : null, entry = known?.final ? known : null;
+      previous = entry?.matte ?? steady(await segmenter.run(frame, frame.width, frame.height, frozen.model, true), previous);
       if (first) setStatus(null); // le modèle est chargé
-      applyMatte(frozen, frame, previous);
+      applyMatte(frozen, frame, frame.width, frame.height, previous, entry);
     }
+    touchAt(time);
     compositor.setSource(frame, frame.width, frame.height);
     compositor.render(frozen, 'result');
+    if (compositor.lost) throw new Error('La carte graphique a été réinitialisée pendant l’export');
     return canvas;
   };
-  const { exportWebM, exportPngSequence } = await import('./video.js');
-  const options = { file, name, range: cut, scale, crop, renderFrame, onProgress, signal };
+  const { exportWebM, exportPngSequence, exportProRes } = await import('./video.js');
+  const options = { file, name, range: cut, scale, crop, safe, renderFrame, onProgress, signal };
   if (type === 'webm') return { ...await exportWebM(options), ext: 'webm' };
+  if (type === 'prores') return { ...await exportProRes({ ...options, readPixels: (buffer) => compositor.read(buffer) }), ext: 'mov' };
   return { ...await exportPngSequence(options), ext: 'zip' };
 }
 
@@ -977,18 +1266,50 @@ function setExporting(on) {
   $('export-controls').hidden = on;
   $('exporting').hidden = !on;
   for (const id of ['transport', 'timeline', 'change', 'crop-toggle', 'pool']) $(id).inert = on;
-  if (on) { media.video?.pause(); setPicking(false); setBrush(null); }
+  if (on) { media.video?.pause(); setPicking(false); setBrush(null); prepare(); }
   setStatus(null);
+}
+
+/** Traduit une erreur technique en cause et en solution, sans perdre le détail. */
+function explain(e) {
+  if (e.name === 'UserError') return e.message;
+  const text = {
+    NotReadableError: 'Le fichier d’origine n’est plus lisible. S’il vient de OneDrive, d’un téléphone ou d’une clé USB, copiez-le d’abord sur l’ordinateur.',
+    NotFoundError: 'Le fichier d’origine a été déplacé, renommé ou supprimé. Ajoutez-le de nouveau.',
+    QuotaExceededError: 'Il n’y a plus assez de place sur le disque. Libérez de l’espace, raccourcissez le passage ou réduisez la définition.',
+    RangeError: 'La mémoire est insuffisante. Raccourcissez le passage ou réduisez la définition.',
+    EncodingError: 'Le navigateur n’a pas réussi à décoder ou encoder cette vidéo. Essayez un autre format d’export, ou réduisez la définition.',
+    OperationError: 'Le navigateur n’a pas réussi à décoder ou encoder cette vidéo. Essayez un autre format d’export, ou réduisez la définition.',
+  }[e.name];
+  const broken = /decod/i.test(e.message) && 'Cette vidéo semble abîmée, ou dans un format mal pris en charge. Convertissez-la en MP4 H.264, ou coupez le passage avant l’endroit qui pose problème.';
+  return `${broken || text || 'Erreur inattendue.'} Détail : ${e.message || e.name}`;
+}
+
+/** Bilan du dernier export ; il reste affiché jusqu'au suivant. */
+function showReport({ title = '', items = [], retry = null } = {}) {
+  $('report').hidden = !title;
+  $('report-title').textContent = title;
+  $('report').querySelector('ul').replaceChildren(...items.map(([name, text]) => {
+    const li = document.createElement('li'), b = document.createElement('b');
+    b.textContent = name;
+    li.append(b, ` ${text}`);
+    return li;
+  }));
+  $('retry').hidden = !retry;
+  $('retry').onclick = retry;
+  if (title) $('report').scrollIntoView({ block: 'nearest' });
 }
 
 /** Exporte les clips l'un après l'autre. Un échec n'arrête pas les suivants. */
 async function exportClips(clips, folder) {
   const shown = media.clip, many = clips.length > 1;
+  commit();
+  showReport();
   setExporting(true);
   const { signal } = exporting;
   // Sans cela, la mise en veille de l'écran peut interrompre un long export.
   const awake = await navigator.wakeLock?.request('screen').catch(() => null);
-  const failed = [], mute = [];
+  const failed = [], notes = [];
   for (const clip of pool.clips) pool.update(clip, { state: clips.includes(clip) ? 'wait' : null });
   try {
     for (const [i, clip] of clips.entries()) {
@@ -1005,21 +1326,43 @@ async function exportClips(clips, folder) {
       };
       progress(0);
       try {
-        if (media.clip !== clip) {
-          const error = await openClip(clip, { quiet: true });
-          if (error) throw new Error(error);
-        }
         const type = output[clip.kind];
-        const { blob, ext, lostAudio } = await (clip.kind === 'image' ? makeImage(type, signal) : makeVideo(type, signal, progress));
-        const name = `${clip.name}-sans-fond.${ext}`;
-        if (folder) await writeTo(folder, blob, name); else download(blob, name);
-        if (lostAudio) mute.push(clip.file.name);
+        let result = null;
+        for (let safe = false; !result; safe = true) {
+          try {
+            if (media.clip !== clip || safe) {
+              const error = await openClip(clip, { quiet: true });
+              if (error) throw Object.assign(new Error(error), { name: 'UserError' });
+            }
+            result = await (clip.kind === 'image' ? makeImage(type, signal) : makeVideo(type, signal, progress, safe));
+          } catch (e) {
+            // Décodeurs, encodeurs et cartes graphiques ont des ratés passagers : on retente une fois, en mode prudent.
+            if (signal.aborted || safe || e.name === 'UserError') throw e;
+            console.warn('Nouvel essai', clip.file.name, e);
+            progress(0);
+            for (let wait = 0; compositor.lost && wait < 50; wait++) await new Promise((resolve) => { setTimeout(resolve, 100); });
+          }
+        }
+        const { blob, ext, lostAudio, release } = result, name = `${clip.name}-sans-fond.${ext}`;
+        if (folder) {
+          try {
+            await writeTo(folder, blob, name);
+            release?.();
+          } catch (e) {
+            // Dossier protégé, synchronisé ou débranché : le travail n'est pas perdu.
+            console.warn('Écriture impossible', name, e);
+            download(blob, name);
+            notes.push([clip.file.name, `Le dossier choisi a refusé ce fichier, il est dans vos Téléchargements. Détail : ${e.message}`]);
+          }
+        } else download(blob, name);
+        if (lostAudio) notes.push([clip.file.name, 'Le son est absent ou incomplet : ce navigateur n’a pas réussi à le convertir.']);
         pool.update(clip, { state: 'done' });
       } catch (e) {
-        if (signal.aborted || e.name === 'AbortError') break;
+        if (signal.aborted) break;
         console.error(clip.file.name, e);
-        failed.push(many ? `${clip.file.name} : ${e.message}` : e.message);
-        pool.update(clip, { state: 'error', error: e.message });
+        const error = explain(e);
+        failed.push({ clip, error });
+        pool.update(clip, { state: 'error', error });
       }
     }
   } finally {
@@ -1029,10 +1372,14 @@ async function exportClips(clips, folder) {
     if (media.clip !== shown) await openClip(shown); else refresh();
   }
   if (signal.aborted) return;
-  const notes = [];
-  if (failed.length) notes.push(many ? `${failed.length} sur ${clips.length} en échec. ${failed.join(' ')}` : failed[0]);
-  if (mute.length) notes.push(`Exporté sans le son, que ce navigateur ne sait pas convertir : ${mute.join(', ')}.`);
-  showError(notes.join(' '));
+  const done = clips.length - failed.length;
+  if (failed.length || notes.length) {
+    showReport({
+      title: !failed.length ? 'Export terminé, avec une remarque' : many ? `${plural(done, 'fichier')} sur ${clips.length} exporté${done > 1 ? 's' : ''}, ${failed.length} en échec` : 'L’export a échoué',
+      items: [...failed.map(({ clip, error }) => [clip.file.name, error]), ...notes],
+      retry: failed.length ? () => { const again = failed.map((f) => f.clip).filter((c) => pool.has(c)); if (again.length && !exporting) exportClips(again, folder); } : null,
+    });
+  }
 }
 
 $('export').onclick = () => {
@@ -1077,6 +1424,16 @@ addEventListener('dragover', (e) => e.preventDefault());
 addEventListener('drop', (e) => { e.preventDefault(); depth = 0; dragging(false); addFiles(e.dataTransfer.files); });
 
 /* ---------- Démarrage ---------- */
+
+/** Efface les gros exports temporaires des visites précédentes, si aucun autre onglet ne s'en sert. */
+async function clearScratch() {
+  const lock = 'sansfond-exports';
+  await navigator.locks.request(lock, { ifAvailable: true }, async (free) => {
+    if (free) await (await navigator.storage.getDirectory()).removeEntry('exports', { recursive: true });
+  }).catch(() => {});
+  navigator.locks.request(lock, { mode: 'shared' }, () => new Promise(() => {}));
+}
+if (navigator.locks && navigator.storage?.getDirectory) clearScratch();
 
 (async () => {
   const adapter = await navigator.gpu?.requestAdapter().catch(() => null);

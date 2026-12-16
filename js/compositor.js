@@ -161,6 +161,16 @@ export class Compositor {
     });
     if (!gl) throw new Error('WebGL2 indisponible');
     this.gl = gl;
+    // Windows peut réinitialiser la carte graphique en plein travail : on repart dès qu'elle revient.
+    canvas.addEventListener('webglcontextlost', (e) => e.preventDefault());
+    canvas.addEventListener('webglcontextrestored', () => { this.#setup(); this.onRestore?.(); });
+    this.#setup();
+  }
+
+  get lost() { return this.gl.isContextLost(); }
+
+  #setup() {
+    const { gl } = this;
     this.programs = {
       alpha: this.#program(FRAG_ALPHA), morph: this.#program(FRAG_MORPH),
       blur: this.#program(FRAG_BLUR), final: this.#program(FRAG_FINAL),
@@ -254,6 +264,15 @@ export class Compositor {
     gl.bindTexture(gl.TEXTURE_2D, this.touch);
     if (source) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
     else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+  }
+
+  /** Relit l'image rendue : RGBA non prémultiplié, première ligne en bas. */
+  read(buffer) {
+    const gl = this.gl, n = this.width * this.height * 4;
+    const px = buffer?.length === n ? buffer : new Uint8Array(n);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.readPixels(0, 0, this.width, this.height, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    return px;
   }
 
   #grey(tex, { data, width, height }) {
