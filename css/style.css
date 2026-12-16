@@ -88,7 +88,7 @@ main[data-kind="image"] [data-video] { display: none; }
 .resume[hidden] { display: none; }
 .resume p { font-size: 15px; flex: 1 1 22ch; }
 .drop .resume .primary { font-size: 15px; padding: 8px 16px; }
-.quiet { color: inherit; text-decoration: underline; text-underline-offset: 3px; padding: 8px 4px; }
+.quiet { background: none; border: 0; font: inherit; cursor: pointer; color: inherit; text-decoration: underline; text-underline-offset: 3px; padding: 8px 4px; }
 .drop .primary { background: #04170b; font-size: 17px; padding: 11px 22px; gap: 10px; }
 .drop .primary svg { width: 20px; height: 20px; }
 .drop .primary:hover { background: #143222; }

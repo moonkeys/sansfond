@@ -7,16 +7,21 @@ Tout se passe dans le navigateur : aucun fichier n'est envoyé sur un serveur.
 
 - **Fond vert ou bleu** : couleur reconnue automatiquement, pipette, tolérance, retrait des reflets. Aperçu en temps réel.
 - **Fond vert qui ne remplit pas l'image** : mode combiné, choisi automatiquement. Dans l'écran vert, la couleur décide (vert sous un bras, manche de guitare) ; autour, l'IA enlève la pièce.
+- **Contours fins** : la part exacte du sujet et du fond est retrouvée dans chaque pixel du bord, pour les mèches de cheveux et le flou de mouvement. Un fond vert mal éclairé est mesuré zone par zone.
+- **Choisir au clic** : un clic sur un objet (guitare, chaise) l'enlève ou le garde ; il est ensuite suivi dans la vidéo.
 - **Retouches** : pinceau pour enlever ou garder une zone. En vidéo, la zone suit le mouvement, change de forme avec le trou et disparaît quand il se referme.
 - **Lecture fluide** : à l'arrêt, le passage est détouré d'avance (trait vert au-dessus du clip) ; la lecture et l'export réutilisent ce calcul.
+- **Sauvegarde automatique** : fichiers, réglages, coupes et retouches se retrouvent en rouvrant la page, sur le même navigateur. Chrome et Edge gardent un lien vers les originaux ; les autres navigateurs, une copie privée.
+- **Hors ligne** : après une première visite, le site s'ouvre sans connexion et s'installe comme un logiciel (Chrome, Edge). Chaque modèle d'IA doit avoir servi une fois.
 - **Annuler, rétablir** : réglages, coupes, recadrage et retouches, séparément pour chaque fichier.
 - **Zoom** : molette sur l'image, et Ctrl + molette sur la timeline.
 - **Sans fond vert** : détourage par IA, avec trois modèles, du plus rapide au plus précis.
 - **Plusieurs fichiers à la fois** : photos et vidéos mélangées, réglages propres à chacune ou copiés sur toutes, export de tout le lot dans un dossier (Chrome, Edge) ou en téléchargements successifs. Un fichier en échec est retenté une fois, n'arrête pas les autres, et sa cause s'affiche.
-- **Passage à garder** : timeline avec vignettes, son et timecode ; seul le passage choisi est calculé et exporté.
+- **Passage à garder** : timeline avec vignettes, son et timecode ; seul le passage choisi est calculé et exporté. Le clip peut être coupé en plusieurs bouts, et les bouts inutiles retirés.
 - **Recadrage** : cadre libre ou 16:9, 9:16, 1:1, 4:5, pour les photos et les vidéos.
 - **Export photo** : PNG ou WebP transparent.
 - **Export vidéo** : WebM VP9 transparent (web, OBS), MOV ProRes 4444 avec alpha 16 bits (montage), les deux avec le son, ou séquence PNG dans un ZIP. Définition réductible en 1080p, 720p ou 480p.
+- **Temps et poids annoncés** : mesurés sur un essai de quelques images avant chaque export.
 
 ## Raccourcis clavier
 
@@ -25,11 +30,14 @@ Tout se passe dans le navigateur : aucun fichier n'est envoyé sur un serveur.
 | Espace | Lire ou mettre en pause |
 | ← → | Image précédente, suivante |
 | I, O | Commencer, finir le passage ici |
+| S | Couper à la tête de lecture |
+| Suppr | Retirer ou remettre le bout sous la tête de lecture |
 | Origine, Fin | Aller au début, à la fin du passage |
 | Entrée, Échap | Appliquer, annuler le recadrage |
 | Ctrl+Z, Ctrl+Maj+Z | Annuler, rétablir |
 | Molette, + − | Zoomer |
 | 0, 1 | Ajuster à la fenêtre, 100 % |
+| X, V | Enlever, garder un objet au clic |
 | E, G | Pinceau enlever, garder |
 | Maj + molette | Taille du pinceau |
 | C | Recadrer, puis appliquer |
@@ -88,9 +96,18 @@ Sur un PC portable à deux cartes graphiques, Chrome utilise souvent la moins pu
 | `js/video.js` | Décodage et export vidéo (WebCodecs) |
 | `js/cache.js` | Masques calculés d'avance |
 | `js/touch.js`, `js/track.js` | Retouches au pinceau et suivi du mouvement |
+| `js/select.js`, `js/select.worker.js` | Choix d'un objet au clic et suivi |
+| `js/cut.js` | Coupes d'un clip |
+| `js/store.js` | Sauvegarde automatique |
+| `js/estimate.js` | Temps et poids d'un export |
+| `sw.js`, `manifest.webmanifest` | Fonctionnement hors ligne et installation |
 | `js/zoom.js` | Zoom et déplacement dans l'image |
 | `js/prores.js`, `js/prores.worker.js` | Encodeur ProRes 4444, sur plusieurs cœurs |
 | `js/zip.js` | Archive ZIP |
+
+## Modifier le site
+
+Un nouveau fichier JavaScript s'ajoute à la liste `FILES` de `sw.js`. Si une bibliothèque change de version, mettre aussi à jour `NEEDED` et le numéro de `LIBS`.
 
 ## Composants tiers
 
@@ -103,5 +120,6 @@ Chargés à l'usage depuis jsDelivr et Hugging Face, versions figées.
 | [Mediabunny](https://github.com/Vanilagy/mediabunny) | MPL 2.0 |
 | [MediaPipe Selfie Segmentation](https://huggingface.co/onnx-community/mediapipe_selfie_segmentation) (personne, très rapide) | Apache 2.0 |
 | [MODNet](https://huggingface.co/Xenova/modnet) (personnes) | Apache 2.0 |
+| [EdgeTAM](https://huggingface.co/onnx-community/EdgeTAM-ONNX) (choix au clic) | Apache 2.0 |
 | [BiRefNet lite](https://huggingface.co/wonfy/BiRefNet_lite-ONNX-webgpu) (tout sujet) | MIT |
 | [BiRefNet lite 512](https://huggingface.co/studioludens/birefnet-lite-512) (sans WebGPU complet) | MIT |

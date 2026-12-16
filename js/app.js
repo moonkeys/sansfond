@@ -1423,10 +1423,12 @@ function planOf(clip) {
   const ready = shown && cache.tag === cacheTag() ? Math.min(frames, cache.times.filter((t) => kept(cut).some(([a, b]) => t >= a - 0.02 && t < b)).length) : 0;
   return { type, mode: look?.mode ?? info.mode, model: look?.model ?? 'live', pixels: w * h, frames, length, ready, sound: soundRate(type, info.sound) };
 }
+/** Ce qui rend l'essai d'un fichier encore valable quand on passe à un autre. */
+const measureOf = ({ type, mode, pixels }) => [type, mode, pixels].join();
 function estimateOf(clip) {
   const plan = planOf(clip);
   if (!plan) return null;
-  if (clip !== media?.clip) return estimate(plan);
+  if (clip !== media?.clip) return estimate(plan, clip.measure?.of === measureOf(plan) ? clip.measure.result : null);
   if (trial?.key !== trialKey()) return null; // l'essai du fichier affiché arrive, inutile d'annoncer un chiffre de moindre qualité
   return plan.image ? trial.result : estimate(plan, trial.result);
 }
@@ -1454,6 +1456,7 @@ async function runTrial(key) {
   }
   if (media !== target || exporting) return;
   if (!job.signal.aborted) trial = { key, result, failed: !result };
+  if (result && media.video) media.clip.measure = { of: measureOf(planOf(media.clip)), result };
   if (!trying) prepare();
   syncEstimate();
 }
@@ -1545,7 +1548,7 @@ function syncEstimate() {
   const videos = clips.filter((c) => c.kind === 'video').length, known = clips.length > 1 && videos && all.length === videos;
   const sum = (name) => all.reduce((n, e) => n + e[name], 0);
   $('batch-total').hidden = !known;
-  if (known) $('batch-total').textContent = `${videos === clips.length ? 'En tout' : videos > 1 ? 'Pour les vidéos' : 'Pour la vidéo'} : environ ${about(sum('seconds'))} et ${weight(sum('bytes'))}.`;
+  if (known) $('batch-total').textContent = `${videos === clips.length ? 'En tout' : videos > 1 ? 'Pour les vidéos' : 'Pour la vidéo'} : environ ${about(sum('seconds'))} et ${weight(sum('bytes'))}.${all.every((e) => e.tried) ? '' : ' Ouvrez chaque fichier sur cette page pour un chiffre plus précis.'}`;
   const need = Math.max(own?.bytes ?? 0, ...all.map((e) => e.bytes));
   $('low-space').hidden = need < spare;
   if (need >= spare) $('low-space').textContent = `Le navigateur ne dispose que de ${weight(Math.max(0, spare))} sur ce disque : libérez de la place, raccourcissez le passage ou réduisez la définition.`;
