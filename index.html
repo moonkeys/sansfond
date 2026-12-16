@@ -46,8 +46,10 @@
     <h1>Sansfond</h1>
     <p id="filename">Vos fichiers restent sur votre appareil.</p>
     <div class="top-end">
+      <span id="saved" class="saved" role="status"></span>
       <button id="help" class="plain icon" aria-label="Raccourcis clavier" title="Raccourcis clavier (?)"><svg class="ico" aria-hidden="true"><use href="#i-keyboard"/></svg></button>
       <button id="change" class="plain" aria-label="Ajouter des fichiers" title="Ajouter des fichiers" hidden><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg><span>Ajouter des fichiers</span></button>
+      <button id="close-all" class="plain icon" aria-label="Tout fermer" title="Tout fermer et repartir de zéro" hidden><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>
     </div>
   </header>
 
@@ -64,6 +66,11 @@
         <h2>Enlevez le fond de vos photos et vidéos</h2>
         <p>Avec un fond vert, ou sans&nbsp;: le site reconnaît votre image et choisit la bonne méthode.</p>
         <button id="pick" class="primary"><svg class="ico" aria-hidden="true"><use href="#i-image-plus"/></svg><span>Choisir des fichiers</span></button>
+        <div id="resume" class="resume" hidden>
+          <p id="resume-text"></p>
+          <button id="resume-go" class="primary"><svg class="ico" aria-hidden="true"><use href="#i-rotate-ccw"/></svg><span>Reprendre</span></button>
+          <button id="resume-drop" class="quiet">Effacer</button>
+        </div>
         <p class="hint">Un seul ou plusieurs à la fois. Vous pouvez aussi les déposer ici, ou coller une image.</p>
       </div>
 
@@ -312,6 +319,17 @@
         <dd><span>Son</span><kbd>M</kbd></dd>
         <dd><span>Zoomer la timeline</span><kbd>Ctrl molette</kbd></dd>
       </dl>
+    </div>
+  </dialog>
+
+  <dialog id="closing" aria-labelledby="closing-title">
+    <form method="dialog">
+      <h2 id="closing-title">Tout fermer ?</h2>
+    </form>
+    <div class="ask">
+      <p>Les réglages, les coupes et les retouches de tous les fichiers ouverts seront effacés. Vos vidéos et photos d’origine ne bougent pas.</p>
+      <button id="closing-yes" class="primary">Tout fermer</button>
+      <button id="closing-no" class="plain">Continuer le travail</button>
     </div>
   </dialog>
 </body>

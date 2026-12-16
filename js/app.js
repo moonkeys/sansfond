@@ -7,6 +7,7 @@ import { Pool } from './pool.js';
 import { MatteCache } from './cache.js';
 import { TouchLayer, needsTrack, trackStroke } from './touch.js';
 import { Selector, drawObjects, followObject, proposals } from './select.js';
+import { Store } from './store.js';
 import { Zoom } from './zoom.js';
 
 const $ = (id) => document.getElementById(id);
@@ -395,25 +396,33 @@ const isMedia = (file) => isVideo(file) || file.type.startsWith('image/') || /\.
 
 const pool = new Pool($('pool'), { onSelect: (clip) => { if (clip !== media?.clip) openClip(clip); }, onRemove: removeClip });
 
-/** Ajoute des fichiers à la liste et ouvre le premier lisible. */
-async function addFiles(files) {
+/** Prépare le rendu au premier fichier. Renvoie un message si le navigateur ne le permet pas. */
+function startCompositor() {
+  try {
+    compositor ??= new Compositor(canvas);
+    compositor.onRestore = () => { if (media) { paintTouch(); refresh(); } };
+    return null;
+  } catch (e) {
+    console.error(e);
+    return 'Votre navigateur ne propose pas WebGL 2, nécessaire au détourage. Essayez une version récente de Chrome, Edge ou Firefox.';
+  }
+}
+
+/** Ajoute des fichiers à la liste et ouvre le premier lisible. handles : liens vers les originaux, dans le même ordre. */
+async function addFiles(files, handles = []) {
+  const links = new Map([...files].map((file, i) => [file, handles[i] ?? null]));
   files = [...files];
   if (!files.length || exporting) return;
   const complain = (text) => {
     if (media) showError(text);
     else document.querySelector('.drop .hint').textContent = text;
   };
-  if (!compositor) {
-    try { compositor = new Compositor(canvas); compositor.onRestore = () => { if (media) { paintTouch(); refresh(); } }; } catch (e) {
-      console.error(e);
-      complain('Votre navigateur ne propose pas WebGL 2, nécessaire au détourage. Essayez une version récente de Chrome, Edge ou Firefox.');
-      return;
-    }
-  }
+  const refused = startCompositor();
+  if (refused) { complain(refused); return; }
   const good = files.filter(isMedia);
   if (!good.length) { complain('Aucune photo ou vidéo dans cette sélection. Pour un dossier, ouvrez-le et choisissez les fichiers.'); return; }
 
-  const added = good.map((file) => pool.add(file, isVideo(file) ? 'video' : 'image'));
+  const added = good.map((file) => Object.assign(pool.add(file, isVideo(file) ? 'video' : 'image'), { id: crypto.randomUUID(), handle: links.get(file) }));
   syncPool();
   readPosters(added);
   const failed = [];
@@ -422,16 +431,17 @@ async function addFiles(files) {
     if (!error) { goTo('cut'); break; }
     if (error === 'replaced') break; // un autre fichier a été choisi entre-temps
     failed.push(`${clip.file.name} : ${error}`);
-    pool.remove(clip);
+    forget(clip);
   }
   syncPool();
+  for (const clip of added) if (pool.has(clip)) keep(clip);
   if (failed.length) complain(failed.join(' '));
 }
 
 function removeClip(clip) {
   if (exporting || pool.clips.length < 2) return;
   const i = pool.clips.indexOf(clip);
-  pool.remove(clip);
+  forget(clip);
   if (media?.clip === clip) openClip(pool.clips[Math.min(i, pool.clips.length - 1)]);
   syncPool();
 }
@@ -455,6 +465,70 @@ function readPosters(clips) {
     }).catch((e) => console.warn('Vignette illisible', clip.file.name, e));
   }
 }
+
+/* ---------- Sauvegarde automatique ---------- */
+
+const store = new Store((state, detail) => {
+  $('saved').dataset.state = state;
+  $('saved').textContent = { saving: 'Enregistrement…', saved: 'Enregistré', failed: `Travail non enregistré. ${detail ?? ''}` }[state];
+  $('saved').title = state === 'saved' ? 'Vous retrouverez votre travail en rouvrant cette page, sur ce navigateur.' : '';
+});
+
+/** Enregistre un fichier, ses réglages, ses coupes et ses retouches. */
+function keep(clip = media?.clip) {
+  if (!clip) return;
+  store.save(clip, () => {
+    if (clip === media?.clip) stash();
+    return { saved: clip.saved, order: pool.clips.indexOf(clip) };
+  });
+  keepMeta();
+}
+const keepMeta = () => store.saveMeta({ output: { ...output }, current: media?.clip.id }).catch((e) => console.warn('Sauvegarde impossible', e));
+function forget(clip) { pool.remove(clip); store.remove(clip.id).catch((e) => console.warn('Sauvegarde impossible', e)); }
+
+/** Au démarrage : rouvre le travail précédent, ou propose de le faire si le navigateur doit d'abord demander l'accès. */
+async function resume() {
+  if (!(await store.open())) return;
+  const { clips, meta } = await store.load();
+  if (!clips.length || pool.clips.length) return;
+  const open = async (ask) => {
+    $('resume').hidden = true;
+    const refused = startCompositor();
+    if (refused) { document.querySelector('.drop .hint').textContent = refused; return; }
+    const missing = [], added = [];
+    for (const record of clips) {
+      try {
+        const file = await store.file(record, ask);
+        added.push(Object.assign(pool.add(file, record.kind), { id: record.id, handle: record.handle, copied: !record.handle, saved: record.saved }));
+      } catch (e) {
+        console.warn('Fichier introuvable', record.name, e);
+        missing.push(record);
+      }
+    }
+    Object.assign(output, meta.output);
+    readPosters(added);
+    const first = added.find((c) => c.id === meta.current) ?? added[0];
+    for (const clip of new Set([first, ...added])) if (clip && !(await openClip(clip))) { goTo('cut'); break; }
+    syncPool();
+    if (!missing.length) return;
+    const text = `${missing.map((r) => r.name).join(', ')} : fichier introuvable ou accès refusé. ${missing.length > 1 ? 'Ils ont peut-être été déplacés, renommés ou supprimés' : 'Il a peut-être été déplacé, renommé ou supprimé'}.`;
+    if (media) { showError(text); return; }
+    document.querySelector('.drop .hint').textContent = text;
+    $('resume').hidden = false;
+  };
+  if ((await Promise.all(clips.map((r) => store.reachable(r)))).every(Boolean)) { await open(false); return; }
+  const when = new Date(meta.date ?? Date.now()).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long' });
+  $('resume-text').textContent = `Votre travail du ${when} est gardé : ${clips.length > 1 ? `${clips[0].name} et ${plural(clips.length - 1, 'autre')}` : clips[0].name}. Le navigateur va vous demander l’accès aux fichiers.`;
+  $('resume').hidden = false;
+  $('resume-go').onclick = () => open(true);
+  $('resume-drop').onclick = async () => { $('resume').hidden = true; await store.clear(); };
+}
+addEventListener('visibilitychange', () => { if (document.hidden) store.flush(); });
+addEventListener('pagehide', () => store.flush());
+
+$('close-all').onclick = () => $('closing').showModal();
+$('closing-no').onclick = () => $('closing').close();
+$('closing-yes').onclick = async () => { await store.clear().catch(() => {}); location.reload(); };
 
 /** Met de côté les réglages du fichier affiché, pour les retrouver en y revenant. */
 function stash() {
@@ -517,7 +591,7 @@ async function openClip(clip, { quiet = false } = {}) {
   updateFormatNote();
   $('transport').hidden = $('timeline').hidden = media.kind !== 'video';
   if (!media.video) reading?.abort();
-  $('change').hidden = false;
+  $('change').hidden = $('close-all').hidden = false;
   main.dataset.state = 'ready';
   pool.setCurrent(clip);
   dropTools();
@@ -573,7 +647,7 @@ function syncPool() {
 
 $('apply-all').onclick = () => {
   const others = pool.clips.filter((c) => c !== media.clip && c.kind === media.kind);
-  for (const c of others) c.saved = { ...c.saved, look: { ...settings } };
+  for (const c of others) { c.saved = { ...c.saved, look: { ...settings } }; keep(c); }
   $('apply-note').textContent = `Réglages copiés sur ${plural(others.length, media.kind === 'video' ? 'autre vidéo' : 'autre photo').replace('autre ', others.length > 1 ? 'autres ' : 'autre ')}.`;
 };
 
@@ -725,7 +799,7 @@ const VIDEO_SHORTCUTS = {
 };
 
 addEventListener('keydown', (e) => {
-  if (!media || exporting || $('keys').open) return;
+  if (!media || exporting || document.querySelector('dialog[open]')) return;
   const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
   const typing = e.target.closest('input[type="number"], select');
   if ((e.ctrlKey || e.metaKey) && !e.altKey && (key === 'z' || key === 'y')) {
@@ -780,6 +854,7 @@ function commit() {
   media.mark = now;
   syncHistory();
   trackAll();
+  keep();
 }
 // Chaque geste terminé peut avoir changé quelque chose : clic, relâchement, champ validé, touche.
 for (const type of ['click', 'change', 'pointerup', 'pointercancel', 'dblclick', 'keyup']) {
@@ -803,6 +878,7 @@ async function restore(state) {
   refresh();
   render();
   trackAll();
+  keep();
 }
 
 function travel(from, to) {
@@ -981,6 +1057,7 @@ function trackAll() {
       }
       if (media === target && !exporting && !signal.aborted) { paintTouch(); render(); }
     }
+    if (job.stroke) keep(target.clip);
     if (tracking === job) {
       tracking = null;
       $('track-note').textContent = target.strokes.some((s) => s.failed) ? 'Une retouche n’a pas pu être suivie : elle reste fixe.' : '';
@@ -1274,8 +1351,8 @@ function scaleOf(m) {
   return m.kind === 'video' && output.height && output.height < short ? output.height / short : 1;
 }
 
-$('format').onchange = () => { output[media.kind] = $('format').value; updateFormatNote(); syncPool(); };
-$('scale').onchange = () => { output.height = +$('scale').value; syncSummary(); };
+$('format').onchange = () => { output[media.kind] = $('format').value; updateFormatNote(); syncPool(); keepMeta(); };
+$('scale').onchange = () => { output.height = +$('scale').value; syncSummary(); keepMeta(); };
 
 const weight = (n) => (n < 1e9 ? `${Math.max(1, Math.round(n / 1e6))} Mo` : `${(n / 1e9).toFixed(1).replace('.', ',')} Go`);
 
@@ -1531,7 +1608,19 @@ addEventListener('beforeunload', (e) => { if (exporting) e.preventDefault(); });
 
 /* ---------- Entrées de fichiers ---------- */
 
-$('pick').onclick = $('change').onclick = () => $('file').click();
+$('pick').onclick = $('change').onclick = async () => {
+  if (!('showOpenFilePicker' in window)) { $('file').click(); return; }
+  // Ce sélecteur garde un lien vers les originaux : la sauvegarde n'a pas besoin de les recopier.
+  try {
+    const handles = await showOpenFilePicker({ id: 'sansfond-medias', multiple: true, types: [{
+      description: 'Photos et vidéos',
+      accept: { 'image/*': ['.jpg', '.jpeg', '.png', '.webp', '.avif', '.gif', '.bmp'], 'video/*': ['.mp4', '.m4v', '.mov', '.webm', '.mkv'] },
+    }] });
+    addFiles(await Promise.all(handles.map((h) => h.getFile())), handles);
+  } catch (e) {
+    if (e.name !== 'AbortError') $('file').click();
+  }
+};
 $('file').onchange = (e) => { addFiles(e.target.files); e.target.value = ''; };
 addEventListener('paste', (e) => {
   const files = [...(e.clipboardData?.files ?? [])].filter(isMedia);
@@ -1542,7 +1631,13 @@ const dragging = (on) => document.body.classList.toggle('dragging', on);
 addEventListener('dragenter', (e) => { e.preventDefault(); depth++; dragging(true); });
 addEventListener('dragleave', () => { if (--depth <= 0) { depth = 0; dragging(false); } });
 addEventListener('dragover', (e) => e.preventDefault());
-addEventListener('drop', (e) => { e.preventDefault(); depth = 0; dragging(false); addFiles(e.dataTransfer.files); });
+addEventListener('drop', (e) => { e.preventDefault(); depth = 0; dragging(false); dropFiles(e.dataTransfer); });
+async function dropFiles(data) {
+  // À lire tout de suite : ces objets ne valent que pendant l'évènement.
+  const files = [...data.files], links = [...data.items].filter((i) => i.kind === 'file').map((i) => i.getAsFileSystemHandle?.().catch(() => null));
+  const handles = await Promise.all(links);
+  addFiles(files, files.map((f, i) => (handles[i]?.kind === 'file' && handles[i].name === f.name ? handles[i] : null)));
+}
 
 /* ---------- Démarrage ---------- */
 
@@ -1555,6 +1650,7 @@ async function clearScratch() {
   navigator.locks.request(lock, { mode: 'shared' }, () => new Promise(() => {}));
 }
 if (navigator.locks && navigator.storage?.getDirectory) clearScratch();
+resume().catch((e) => console.warn('Reprise impossible', e));
 
 (async () => {
   const adapter = await navigator.gpu?.requestAdapter().catch(() => null);
