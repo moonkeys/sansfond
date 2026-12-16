@@ -5,6 +5,7 @@ import { Timeline, timecode } from './timeline.js';
 import { CropBox } from './crop.js';
 import { Pool } from './pool.js';
 import { MatteCache } from './cache.js';
+import { kept, lengthOf, pieceAt, pieces, split, tidy, toggle } from './cut.js';
 import { TouchLayer, needsTrack, trackStroke } from './touch.js';
 import { Selector, drawObjects, followObject, proposals } from './select.js';
 import { Store } from './store.js';
@@ -284,15 +285,17 @@ function prepare() {
   prepareTimer = setTimeout(async () => {
     const { signal } = preparing = new AbortController();
     const target = media, look = { mode: settings.mode, key: settings.key }, { model } = settings;
-    const { file, crop, cut: { start, end } } = target;
+    const { file, crop, cut } = target, ranges = kept(cut);
     cache.use(cacheTag());
-    const goal = [cache.tag, start, end, look.mode === 'mix' && look.key].join();
+    const goal = [cache.tag, ranges, look.mode === 'mix' && look.key].join();
     if (target.prepared === goal) return;
-    const from = Math.min(Math.max(start, target.video.currentTime), end);
+    // D'abord ce qui suit la tête de lecture, puis le reste.
+    const from = Math.min(Math.max(cut.start, target.video.currentTime), cut.end);
+    const parts = [...ranges.map(([a, b]) => [Math.max(a, from), b]), ...ranges.map(([a, b]) => [a, Math.min(b, from)])];
     let drawn = 0;
     try {
       const { smallFrames } = await import('./video.js');
-      for (const [a, b] of [[from, end], [start, from]]) {
+      for (const [a, b] of parts) {
         if (b - a < 0.002) continue;
         let previous = null;
         for await (const { canvas: frame, time } of smallFrames({ file, crop, start: a, end: b, long: model === 'live' ? 512 : 1024, signal })) {
@@ -388,7 +391,7 @@ async function readVideo(file) {
     URL.revokeObjectURL(url);
     throw e;
   }
-  return { kind: 'video', video, url, cut: { start: 0, end: video.duration }, width: video.videoWidth, height: video.videoHeight };
+  return { kind: 'video', video, url, cut: { start: 0, end: video.duration, marks: [] }, width: video.videoWidth, height: video.videoHeight };
 }
 
 const isVideo = (file) => file.type.startsWith('video/') || /\.(mp4|m4v|mov|webm|mkv)$/i.test(file.name);
@@ -666,10 +669,19 @@ function seek(t) {
   updateTime(video.currentTime);
 }
 
-/** Déplace une coupe et montre l'image correspondante. */
+/** Déplace une coupe et montre l'image correspondante. edge : 'start', 'end' ou numéro de repère. */
 function moveEdge(edge, t) {
   if (exporting) return;
   media.video.pause();
+  if (edge !== 'start' && edge !== 'end') {
+    const { fps, cut } = media, i = +edge, gap = 2 / fps, list = pieces(cut);
+    t = Math.round(Math.min(list[i + 1].end - gap, Math.max(list[i].start + gap, t)) * fps) / fps;
+    media.cut = { ...cut, marks: cut.marks.map((m, k) => (k === i ? { ...m, t } : m)) };
+    syncCut();
+    // On montre la dernière image gardée avant la coupe, ou la première après.
+    seek(list[i].off ? t + 0.5 / fps : t - 0.5 / fps);
+    return;
+  }
   setCut({ [edge]: t }, edge);
   seek(edge === 'end' ? Math.max(media.cut.start, media.cut.end - 0.5 / media.fps) : media.cut.start);
 }
@@ -684,7 +696,28 @@ function updateTime(t = media?.video?.currentTime) {
   if (!media?.video) return;
   $('time').textContent = timecode(Math.floor(t * media.fps + 0.01) / media.fps, media.fps);
   timeline.update({ time: t });
+  syncPiece(t);
 }
+
+/** Le bouton vise le bout où se trouve la tête de lecture. */
+function syncPiece(t = media.video.currentTime) {
+  const { cut } = media, i = pieceAt(cut, t), list = pieces(cut);
+  $('piece-off').hidden = list.length < 2;
+  $('piece-off').disabled = i < 0;
+  label('piece-off', list[i]?.off ? 'Remettre ce bout' : 'Retirer ce bout');
+  $('piece-off').querySelector('use').setAttribute('href', list[i]?.off ? '#i-rotate-ccw' : '#i-trash-2');
+}
+
+function setPieces(cut) {
+  if (cut === media.cut) return;
+  media.cut = cut;
+  syncCut();
+}
+function splitHere() {
+  const { fps, video } = media;
+  setPieces(split(media.cut, Math.floor(video.currentTime * fps + 0.01) / fps, 2 / fps));
+}
+function togglePiece() { setPieces(toggle(media.cut, pieceAt(media.cut, media.video.currentTime))); }
 
 /** Change le passage à garder ; les valeurs absentes ne bougent pas. */
 function setCut({ start = media.cut.start, end = media.cut.end }, moved) {
@@ -694,19 +727,19 @@ function setCut({ start = media.cut.start, end = media.cut.end }, moved) {
   end = duration - end < 0.5 / fps ? duration : snap(end);
   if (moved === 'start') start = Math.max(0, Math.min(start, end - gap));
   else end = Math.min(duration, Math.max(end, start + gap));
-  media.cut = { start, end };
+  media.cut = tidy({ start, end, marks: media.cut.marks }, gap);
   syncCut();
 }
 
 function syncCut() {
-  const { cut: { start, end }, video: { duration }, fps } = media;
-  timeline.update({ start, end });
-  const whole = start === 0 && end === duration;
-  $('cut-text').textContent = whole
-    ? 'Faites glisser les bords du clip pour choisir le passage'
-    : `${timecode(start, fps)} à ${timecode(end, fps)}`;
+  const { cut, video: { duration }, fps } = media, { start, end, marks = [] } = cut, ranges = kept(cut);
+  timeline.update({ start, end, marks });
+  const whole = start === 0 && end === duration && !marks.length;
+  $('cut-text').textContent = ranges.length > 1 ? `${ranges.length} passages gardés, mis bout à bout`
+    : whole ? 'Faites glisser les bords du clip pour choisir le passage' : `${timecode(start, fps)} à ${timecode(end, fps)}`;
   $('cut-all').hidden = whole;
-  $('total').textContent = timecode(end - start, fps);
+  $('total').textContent = timecode(lengthOf(cut), fps);
+  syncPiece();
   syncSummary();
 }
 
@@ -714,11 +747,12 @@ function bindVideo(video, quiet) {
   const current = media;
   const onFrame = (_, info) => {
     if (media !== current) return;
-    const { start, end } = media.cut, before = media.shown;
+    const { start, end } = media.cut, before = media.shown, hole = pieces(media.cut).find((p) => p.off && video.currentTime >= p.start - 0.02 && video.currentTime < p.end - 0.02);
     media.shown = info?.mediaTime ?? video.currentTime;
     if (exporting || cropping) { /* rien à montrer */ } else if (!video.paused) {
       updateTime();
       if (!video.seeking && end < video.duration && video.currentTime >= end - 0.02) video.currentTime = start;
+      else if (!video.seeking && hole) video.currentTime = hole.end;
       else playFrame(media.shown);
     } else if (media.shown !== before) refresh();
     schedule();
@@ -779,7 +813,9 @@ $('start-here').onclick = startHere;
 $('end-here').onclick = endHere;
 $('tl-in').onclick = () => timeline.setZoom(timeline.zoom * 1.6);
 $('tl-out').onclick = () => timeline.setZoom(timeline.zoom / 1.6);
-$('cut-all').onclick = () => setCut({ start: 0, end: media.video.duration });
+$('cut-all').onclick = () => setPieces({ start: 0, end: media.video.duration, marks: [] });
+$('split').onclick = splitHere;
+$('piece-off').onclick = togglePiece;
 $('sound').onclick = toggleSound;
 function toggleSound() {
   const v = media?.video;
@@ -795,7 +831,7 @@ const SHORTCUTS = {
   '?': () => $('keys').showModal(),
 };
 const VIDEO_SHORTCUTS = {
-  ' ': togglePlay, i: startHere, o: endHere, m: toggleSound, ArrowLeft: () => step(-1), ArrowRight: () => step(1), Home: goStart, End: goEnd,
+  ' ': togglePlay, s: splitHere, Delete: togglePiece, Backspace: togglePiece, i: startHere, o: endHere, m: toggleSound, ArrowLeft: () => step(-1), ArrowRight: () => step(1), Home: goStart, End: goEnd,
 };
 
 addEventListener('keydown', (e) => {
@@ -1361,7 +1397,7 @@ function syncSummary() {
   const rows = [['Image', `${size(even(media.width), even(media.height))} px`]];
   let action = 'Télécharger l’image';
   if (media.video) {
-    const length = media.cut.end - media.cut.start;
+    const length = lengthOf(media.cut);
     rows.unshift(['Durée', seconds(length)]);
     rows.push(['Images', `${Math.round(length * media.fps)} à ${String(media.fps).replace('.', ',')} i/s`]);
     action = `Télécharger ${seconds(length)} de vidéo`;
@@ -1452,7 +1488,7 @@ async function makeVideo(type, signal, onProgress, safe) {
     return canvas;
   };
   const { exportWebM, exportPngSequence, exportProRes } = await import('./video.js');
-  const options = { file, name, range: cut, scale, crop, safe, renderFrame, onProgress, signal };
+  const options = { file, name, ranges: kept(cut), scale, crop, safe, renderFrame, onProgress, signal };
   if (type === 'webm') return { ...await exportWebM(options), ext: 'webm' };
   if (type === 'prores') return { ...await exportProRes({ ...options, readPixels: (buffer) => compositor.read(buffer) }), ext: 'mov' };
   return { ...await exportPngSequence(options), ext: 'zip' };

@@ -100,6 +100,17 @@ export async function* smallFrames({ file, crop, start, end, long, every = 0, si
   }
 }
 
+/** Passages à exporter, ramenés à ce que contient vraiment la vidéo, et leur durée totale. */
+async function clampRanges(ranges, track) {
+  const first = await track.getFirstTimestamp(), last = await track.computeDuration();
+  const list = ranges.map(([a, b]) => [Math.max(a, first), Math.min(b, last)]).filter(([a, b]) => b - a > 0.001);
+  if (!list.length) throw new UserError('Le passage choisi ne contient aucune image. Élargissez-le dans la timeline.');
+  return { list, total: list.reduce((sum, [a, b]) => sum + b - a, 0) };
+}
+
+/** Instants des images d'un export à cadence constante, passages mis bout à bout. */
+const steadyTimes = (list, fps) => list.flatMap(([a, b]) => Array.from({ length: Math.max(1, Math.round((b - a) * fps)) }, (_, i) => a + (i + 0.01) / fps));
+
 async function frameRate(track) {
   const { averagePacketRate: rate } = await track.computePacketStats(200);
   const near = USUAL_RATES.reduce((a, b) => (Math.abs(b - rate) < Math.abs(a - rate) ? b : a));
@@ -153,11 +164,11 @@ export async function readTimeline({ file, duration, count, height, signal, onRa
 
 /**
  * WebM VP9 avec couche alpha, son conservé.
- * range : { start, end } en secondes ; crop : { x, y, w, h } ou null ; scale : réduction (1 = taille d'origine).
+ * ranges : passages gardés [[début, fin], ...] en secondes, mis bout à bout ; crop : { x, y, w, h } ou null ; scale : réduction (1 = taille d'origine).
  * @param {(frame: OffscreenCanvas, time: number) => Promise<HTMLCanvasElement>} renderFrame
  */
 export const exportWebM = (options) => watched(options, webm);
-async function webm({ file, range, scale, crop, safe, renderFrame, onProgress, signal }) {
+async function webm({ file, ranges, scale, crop, safe, renderFrame, onProgress, signal }) {
   const { input, track, area, width, height } = await open(file, { scale, crop, even: true });
   const disk = await scratchFile('webm').catch(() => null);
   let kept = false;
@@ -174,23 +185,27 @@ async function webm({ file, range, scale, crop, safe, renderFrame, onProgress, s
     }
     if (!codec) throw new UserError('Ce navigateur ne sait pas encoder de WebM transparent. Choisissez un autre format, ou utilisez Chrome ou Edge.');
 
-    const start = Math.max(range.start, await track.getFirstTimestamp()), end = Math.min(range.end, await track.computeDuration());
+    const { list, total } = await clampRanges(ranges, track);
     const video = new VideoSampleSource({ codec, ...options });
     output.addVideoTrack(video);
-    const sound = await soundOf(input, start, end, signal, 'opus');
+    const sound = await soundOf(input, list, signal, 'opus');
     if (sound.source) output.addAudioTrack(sound.source);
     await output.start();
 
     const sendImages = async () => {
       const paint = framePainter(area, width, height);
-      for await (const sample of new VideoSampleSink(track).samples(start, end)) {
-        if (signal.aborted) { sample.close(); throw abortError(); }
-        const frame = paint(sample), { timestamp: time, duration } = sample;
-        sample.close();
-        const from = Math.max(0, time - start), to = Math.min(end - start, time + duration - start);
-        const shot = new VideoSample(await renderFrame(frame, time), { timestamp: from, duration: Math.max(0.001, to - from) });
-        try { await video.add(shot); } finally { shot.close(); }
-        onProgress(Math.min(1, to / (end - start)));
+      let base = 0; // durée déjà écrite
+      for (const [start, end] of list) {
+        for await (const sample of new VideoSampleSink(track).samples(start, end)) {
+          if (signal.aborted) { sample.close(); throw abortError(); }
+          const frame = paint(sample), { timestamp: time, duration } = sample;
+          sample.close();
+          const from = base + Math.max(0, time - start), to = base + Math.min(end - start, time + duration - start);
+          const shot = new VideoSample(await renderFrame(frame, time), { timestamp: from, duration: Math.max(0.001, to - from) });
+          try { await video.add(shot); } finally { shot.close(); }
+          onProgress(Math.min(1, to / total));
+        }
+        base += end - start;
       }
       video.close();
     };
@@ -209,7 +224,7 @@ async function webm({ file, range, scale, crop, safe, renderFrame, onProgress, s
 }
 
 /** Son du passage. Un son illisible n'empêche pas l'export : il est signalé par « lost ». */
-async function soundOf(input, start, end, signal, codec) {
+async function soundOf(input, ranges, signal, codec) {
   const track = await input.getPrimaryAudioTrack();
   const result = { source: null, lost: false, send: async () => {} };
   if (!track) return result;
@@ -217,18 +232,24 @@ async function soundOf(input, start, end, signal, codec) {
   if (!(await track.canDecode()) || (codec === 'opus' && !(await canEncodeAudio(codec, transform)))) return { ...result, lost: true };
   const source = result.source = new AudioBufferSource(codec === 'opus' ? { codec, quality: new Quality('high'), transform } : { codec });
   result.send = async () => {
-    let at = start; // instant jusqu'où le son est écrit
+    const silence = (seconds, { sampleRate, numberOfChannels }) => source.add(new AudioBuffer({ length: Math.round(seconds * sampleRate), numberOfChannels, sampleRate }));
     try {
-      for await (const { buffer, timestamp } of new AudioBufferSink(track).buffers(start, end)) {
-        if (signal.aborted) return;
-        const { sampleRate: rate, numberOfChannels: channels, length } = buffer;
-        const from = Math.max(0, Math.round((at - timestamp) * rate)), to = Math.min(length, Math.round((end - timestamp) * rate));
-        const gap = Math.max(0, Math.round((timestamp - at) * rate)), silence = gap > rate * 0.02 ? gap : 0;
-        if (to <= from) continue;
-        const part = new AudioBuffer({ length: silence + to - from, numberOfChannels: channels, sampleRate: rate });
-        for (let c = 0; c < channels; c++) part.copyToChannel(buffer.getChannelData(c).subarray(from, to), c, silence);
-        await source.add(part);
-        at += part.length / rate;
+      let format = null;
+      for (const [i, [start, end]] of ranges.entries()) {
+        let at = start; // instant jusqu'où le son est écrit
+        for await (const { buffer, timestamp } of new AudioBufferSink(track).buffers(start, end)) {
+          if (signal.aborted) return;
+          const { sampleRate: rate, numberOfChannels: channels, length } = format = buffer;
+          const from = Math.max(0, Math.round((at - timestamp) * rate)), to = Math.min(length, Math.round((end - timestamp) * rate));
+          if (to <= from) continue;
+          if (timestamp - at > 0.02) { await silence(timestamp - at, buffer); at = timestamp; }
+          const part = new AudioBuffer({ length: to - from, numberOfChannels: channels, sampleRate: rate });
+          for (let c = 0; c < channels; c++) part.copyToChannel(buffer.getChannelData(c).subarray(from, to), c);
+          await source.add(part);
+          at += part.length / rate;
+        }
+        // Un passage au son trop court décalerait tous les suivants.
+        if (i < ranges.length - 1 && end - at > 0.001) await silence(end - at, format ?? { sampleRate: 48000, numberOfChannels: transform.numberOfChannels });
       }
     } catch (e) {
       if (signal.aborted) return;
@@ -242,18 +263,15 @@ async function soundOf(input, start, end, signal, codec) {
 
 /** Séquence PNG à cadence constante, dans un ZIP : importable dans tous les logiciels de montage. */
 export const exportPngSequence = (options) => watched(options, pngSequence);
-async function pngSequence({ file, name, range, scale, crop, renderFrame, onProgress, signal }) {
+async function pngSequence({ file, name, ranges, scale, crop, renderFrame, onProgress, signal }) {
   const { input, track, area, width, height } = await open(file, { scale, crop });
   try {
     const fps = await frameRate(track);
-    const start = Math.max(range.start, await track.getFirstTimestamp());
-    const end = Math.min(range.end, await track.computeDuration());
-    const count = Math.max(1, Math.round((end - start) * fps));
+    const times = steadyTimes((await clampRanges(ranges, track)).list, fps), count = times.length;
 
     const zip = new ZipBuilder();
     const paint = framePainter(area, width, height);
     const folder = `${name}_${fps}ips`;
-    const times = Array.from({ length: count }, (_, i) => start + (i + 0.01) / fps);
     let i = 0;
     for await (const sample of new VideoSampleSink(track).samplesAtTimestamps(times)) {
       if (signal.aborted) { sample?.close(); throw abortError(); }
@@ -330,7 +348,7 @@ async function scratchFile(ext) {
  * @param {(buffer?: Uint8Array) => Uint8Array} readPixels lit l'image rendue, première ligne en bas
  */
 export const exportProRes = (options) => watched(options, prores);
-async function prores({ file, range, scale, crop, renderFrame, readPixels, onProgress, signal }) {
+async function prores({ file, ranges, scale, crop, renderFrame, readPixels, onProgress, signal }) {
   const { input, track, area, width, height } = await open(file, { scale, crop });
   const pool = new ProResPool(Math.min(8, Math.max(1, (navigator.hardwareConcurrency || 4) - 3)));
   // Sans accès au disque (navigation privée, Safari ancien), on garde tout en mémoire.
@@ -339,13 +357,11 @@ async function prores({ file, range, scale, crop, renderFrame, readPixels, onPro
   const output = new Output({ format: new MovOutputFormat({ fastStart: false }), target: disk ? new StreamTarget(disk.writable, { chunked: true }) : new BufferTarget() });
   try {
     const fps = await frameRate(track);
-    const start = Math.max(range.start, await track.getFirstTimestamp());
-    const end = Math.min(range.end, await track.computeDuration());
-    const count = Math.max(1, Math.round((end - start) * fps));
+    const { list } = await clampRanges(ranges, track), times = steadyTimes(list, fps), count = times.length;
     const video = new EncodedVideoPacketSource('prores');
     output.addVideoTrack(video, { frameRate: fps });
 
-    const sound = await soundOf(input, start, end, signal, 'pcm-s16');
+    const sound = await soundOf(input, list, signal, 'pcm-s16');
     if (sound.source) output.addAudioTrack(sound.source);
     await output.start();
 
@@ -359,7 +375,6 @@ async function prores({ file, range, scale, crop, renderFrame, readPixels, onPro
     };
     const sendImages = async () => {
       const paint = framePainter(area, width, height);
-      const times = Array.from({ length: count }, (_, i) => start + (i + 0.01) / fps);
       let last = null; // une image manquante répète la précédente, pour garder la durée
       for await (const sample of new VideoSampleSink(track).samplesAtTimestamps(times)) {
         if (signal.aborted) { sample?.close(); throw abortError(); }

@@ -253,6 +253,8 @@
       <div class="tl-tools">
         <button id="start-here" class="plain" title="Couper avant cette image (I)">Commencer ici <kbd>I</kbd></button>
         <button id="end-here" class="plain" title="Couper après cette image (O)">Finir ici <kbd>O</kbd></button>
+        <button id="split" class="plain" title="Couper le clip en deux à la tête de lecture (S)"><svg class="ico" aria-hidden="true"><use href="#i-scissors"/></svg><span>Couper</span> <kbd>S</kbd></button>
+        <button id="piece-off" class="plain" title="Retirer le bout où se trouve la tête de lecture (Suppr)" hidden><svg class="ico" aria-hidden="true"><use href="#i-trash-2"/></svg><span>Retirer ce bout</span></button>
         <output id="cut-text"></output>
         <button id="cut-all" class="plain">Vidéo entière</button>
         <div class="group" role="group" aria-label="Zoom de la timeline">
@@ -266,6 +268,7 @@
           <canvas class="ruler" data-tl="ruler"></canvas>
           <canvas class="clip video" data-tl="video"></canvas>
           <div class="clip audio"><canvas data-tl="audio"></canvas><span class="silent">Pas de son</span></div>
+          <div data-tl="pieces"></div>
           <div class="cut-off" data-tl="before"></div>
           <div class="cut-off after" data-tl="after"></div>
           <canvas class="cache" data-tl="cache"></canvas>
@@ -315,6 +318,8 @@
         <dd><span>Lire ou mettre en pause</span><kbd>Espace</kbd></dd>
         <dd><span>Image précédente, suivante</span><kbd>← →</kbd></dd>
         <dd><span>Commencer, finir ici</span><kbd>I O</kbd></dd>
+        <dd><span>Couper à la tête de lecture</span><kbd>S</kbd></dd>
+        <dd><span>Retirer ou remettre un bout</span><kbd>Suppr</kbd></dd>
         <dd><span>Début, fin du passage</span><kbd>Origine Fin</kbd></dd>
         <dd><span>Son</span><kbd>M</kbd></dd>
         <dd><span>Zoomer la timeline</span><kbd>Ctrl molette</kbd></dd>
