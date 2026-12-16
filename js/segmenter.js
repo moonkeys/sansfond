@@ -27,6 +27,14 @@ export class Segmenter {
     this.#worker = w;
   }
 
+  /** Abandonne le calcul ou le téléchargement en cours (changement de modèle ou de méthode). */
+  cancel() {
+    this.#worker?.terminate();
+    this.#worker = null;
+    for (const job of this.#pending.values()) job.reject(new DOMException('Détourage interrompu', 'AbortError'));
+    this.#pending.clear();
+  }
+
   /** @returns {Promise<{data: Uint8Array, width: number, height: number}>} */
   async run(source, w, h, model) {
     if (!this.#worker) this.#start();

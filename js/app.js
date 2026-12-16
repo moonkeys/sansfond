@@ -122,8 +122,10 @@ async function refreshAI() {
     }
     if (media === target) { setStatus(null); showError(null); }
   } catch (e) {
-    console.error(e);
-    if (media === target) {
+    if (e.name === 'AbortError') {
+      aiDirty = true; // relance avec les nouveaux réglages, si l'IA est toujours choisie
+    } else if (media === target) {
+      console.error(e);
       setStatus(null);
       aiDirty = false;
       target.video?.pause();
@@ -329,8 +331,8 @@ function setPicking(on) {
   render();
 }
 
-radios('mode').forEach((r) => { r.onchange = () => { settings.mode = r.value; setPicking(false); showError(null); syncControls(); refresh(); }; });
-radios('model').forEach((r) => { r.onchange = () => { settings.model = r.value; showError(null); refresh(); }; });
+radios('mode').forEach((r) => { r.onchange = () => { settings.mode = r.value; if (aiBusy) segmenter.cancel(); setPicking(false); showError(null); syncControls(); refresh(); }; });
+radios('model').forEach((r) => { r.onchange = () => { settings.model = r.value; if (aiBusy) segmenter.cancel(); showError(null); refresh(); }; });
 radios('view').forEach((r) => { r.onchange = () => { view = r.value; render(); }; });
 radios('back').forEach((r) => {
   r.onchange = () => {
