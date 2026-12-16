@@ -1,5 +1,8 @@
 // Côté page : dialogue avec le worker IA.
 
+/** Grand côté utile d'une image de vidéo, selon le modèle. */
+export const longOf = (model) => ({ live: 512, depth: 768 })[model] ?? 1024;
+
 export class Segmenter {
   #worker = null;
   #pending = new Map();
@@ -42,11 +45,11 @@ export class Segmenter {
     this.#pending.clear();
   }
 
-  /** @returns {Promise<{data: Uint8Array, width: number, height: number}>} */
-  async run(source, w, h, model, video = false) {
+  /** place, pour la distance : { series, time, rect, base }, voir depth.js. @returns {Promise<{data: Uint8Array, width: number, height: number}>} */
+  async run(source, w, h, model, video = false, place = undefined) {
     if (!this.#worker) this.#start();
     // En vidéo, relire l'image depuis la carte graphique coûte plus cher que le petit modèle.
-    const k = Math.min(1, (!video ? 1280 : model === 'live' ? 512 : 1024) / Math.max(w, h));
+    const k = Math.min(1, (!video ? 1280 : longOf(model)) / Math.max(w, h));
     const bitmap = await createImageBitmap(source, {
       resizeWidth: Math.max(1, Math.round(w * k)), resizeHeight: Math.max(1, Math.round(h * k)), resizeQuality: video ? 'medium' : 'high',
     });
@@ -54,7 +57,7 @@ export class Segmenter {
     return new Promise((resolve, reject) => {
       const id = ++this.#id;
       this.#pending.set(id, { resolve, reject, model, video, sent: performance.now() });
-      this.#worker.postMessage({ id, model, bitmap, video }, [bitmap]);
+      this.#worker.postMessage({ id, model, bitmap, video, place }, [bitmap]);
     });
   }
 }

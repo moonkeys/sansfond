@@ -6,7 +6,7 @@ const SITE = 'sansfond-site';
 const LIBS = 'sansfond-libs-1'; // à renuméroter quand une bibliothèque change de version
 const FILES = [
   './', 'css/style.css', 'manifest.webmanifest', 'icons/icon-192.png',
-  ...['app', 'cache', 'compositor', 'crop', 'cut', 'estimate', 'pool', 'prores', 'prores.worker', 'screen', 'segment.worker', 'segmenter',
+  ...['app', 'cache', 'compositor', 'crop', 'cut', 'depth', 'estimate', 'pool', 'prores', 'prores.worker', 'screen', 'segment.worker', 'segmenter',
     'select', 'select.worker', 'store', 'timeline', 'touch', 'track', 'video', 'zip', 'zoom'].map((name) => `js/${name}.js`),
 ];
 const NEEDED = [

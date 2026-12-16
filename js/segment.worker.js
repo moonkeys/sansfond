@@ -1,6 +1,8 @@
 // Détourage IA dans un worker, pour que l'interface reste fluide.
 import { AutoModel, Tensor, env } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.min.js';
 
+import { Scale } from './depth.js';
+
 env.allowLocalModels = false;
 
 const IMAGENET = { mean: [0.485, 0.456, 0.406], std: [0.229, 0.224, 0.225], sigmoid: true };
@@ -41,6 +43,16 @@ const MODELS = {
       options: { revision: '962e67969ec6acec9c19fab76acee4f5e22e990c', dtype: 'fp32' },
       ...IMAGENET, size: () => [512, 512],
     }),
+  // Depth Anything V2 Small : distance de chaque point. Licence Apache 2.0.
+  depth: (gpu, f16) => ({
+    id: 'onnx-community/depth-anything-v2-small',
+    options: { revision: '4472b7362082ad9968fee890ca0f1e5aca36b93d', dtype: gpu ? (f16 ? 'fp16' : 'fp32') : 'uint8' },
+    ...IMAGENET, depth: true,
+    size(w, h, video) {
+      const k = Math.min((!video ? 518 : gpu ? 308 : 252) / Math.min(w, h), 1120 / Math.max(w, h));
+      return [w, h].map((v) => Math.max(14, Math.round((v * k) / 14) * 14));
+    },
+  }),
 };
 
 let loaded = null; // { name, model, spec }
@@ -153,9 +165,10 @@ function refine(matte, mw, mh, bitmap) {
   return { values: I.map((v, i) => mA[i] * v + mB[i]), width: w, height: h };
 }
 
+const scale = new Scale();
 let last = null; // dernière image analysée et son masque
 
-async function run(name, received, video) {
+async function run(name, received, video, place) {
   const current = await load(name);
   // Une seule lecture depuis la carte graphique ; la suite travaille sur cette copie en mémoire.
   const bitmap = new OffscreenCanvas(received.width, received.height);
@@ -164,7 +177,7 @@ async function run(name, received, video) {
   const { model, spec } = current;
   const [w, h] = spec.size(bitmap.width, bitmap.height, video);
   const data = pixels(bitmap, w, h);
-  if (last?.owner === current && last.width === w && last.ratio === bitmap.width / bitmap.height && unchanged(data, last.data, w, h)) {
+  if (last?.owner === current && last.width === w && last.ratio === bitmap.width / bitmap.height && last.series === place?.series && unchanged(data, last.data, w, h)) {
     return { ...last.matte, data: last.matte.data.slice() };
   }
   const n = w * h, input = new Float32Array(n * 3);
@@ -179,6 +192,12 @@ async function run(name, received, video) {
   if (spec.refine) result = refine(result.values, ow, oh, bitmap);
   const { values, width, height } = result;
   const ratio = bitmap.width / bitmap.height;
+  if (spec.depth) {
+    const matte = scale.apply(values, width, height, place);
+    output.dispose?.();
+    last = { owner: current, data, width: w, ratio, series: place.series, matte: { data: matte.data.slice(), width, height } };
+    return matte;
+  }
   const matte = new Uint8Array(width * height);
   for (let i = 0; i < matte.length; i++) {
     const v = spec.sigmoid ? 1 / (1 + Math.exp(-values[i])) : values[i];
@@ -191,10 +210,10 @@ async function run(name, received, video) {
 
 // Une seule tâche à la fois, dans l'ordre d'arrivée.
 let queue = Promise.resolve();
-onmessage = ({ data: { id, model, bitmap, video } }) => {
+onmessage = ({ data: { id, model, bitmap, video, place } }) => {
   queue = queue.then(async () => {
     try {
-      const matte = await run(model, bitmap, video);
+      const matte = await run(model, bitmap, video, place);
       postMessage({ type: 'result', id, matte }, [matte.data.buffer]);
     } catch (e) {
       console.error(e);

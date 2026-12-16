@@ -1,6 +1,7 @@
 import { Compositor } from './compositor.js';
 import { detectScreen, plateMap, trustMap } from './screen.js';
-import { Segmenter, steady } from './segmenter.js';
+import { Segmenter, longOf, steady } from './segmenter.js';
+import { bestDistance, distanceBehind } from './depth.js';
 import { Timeline, timecode } from './timeline.js';
 import { CropBox } from './crop.js';
 import { Pool } from './pool.js';
@@ -22,6 +23,7 @@ const setRadio = (name, value) => radios(name).forEach((r) => { r.checked = r.va
 const DEFAULTS = {
   key: [0, 177, 64], tolerance: 35, softness: 80, shade: 40, spill: 100,
   threshold: 50, hardness: 10, clean: true, grow: 0, feather: 0, detail: 100,
+  distance: null, fade: 10, // distance : null tant qu'elle n'a pas été devinée sur l'image
 };
 const SLIDERS = {
   chroma: [
@@ -33,6 +35,10 @@ const SLIDERS = {
   ai: [
     ['threshold', 'Seuil', 0, 100, 1, 'Plus haut : garde moins de choses'],
     ['hardness', 'Netteté', 0, 100, 1, 'Plus haut : bords plus francs'],
+  ],
+  depth: [
+    ['distance', 'Garder jusqu’à', 0, 100, 0.5, 'Vers la droite : garde des choses plus lointaines. À fond, seul le ciel disparaît'],
+    ['fade', 'Fondu', 0, 100, 1, 'Efface progressivement ce qui approche de la limite, par exemple un sol continu'],
   ],
   edge: [
     ['detail', 'Finesse', 0, 100, 1, 'Retrouve les mèches de cheveux et le flou de mouvement'],
@@ -49,6 +55,8 @@ const EDGES = {
   fast: { threshold: DEFAULTS.threshold, hardness: DEFAULTS.hardness },
   precise: { threshold: DEFAULTS.threshold, hardness: DEFAULTS.hardness },
 };
+/** Modèle dont une méthode a besoin. */
+const modelOf = (look) => (look.mode === 'depth' ? 'depth' : look.model);
 const FORMATS = {
   image: [
     ['png', 'PNG transparent', 'Sans perte, lu partout.'],
@@ -73,7 +81,7 @@ let media = null;
 let view = 'result';
 let detectedKey = null;
 let exporting = null;  // AbortController pendant un export
-let picking = false;
+let picking = null;    // null | 'color' | 'distance'
 let matted = null;     // { bitmap, model, matte } : dernier masque calculé pour une photo
 let cropping = false;
 let reading = null;    // AbortController de la lecture des vignettes et du son
@@ -159,7 +167,7 @@ let aiBusy = false, aiDirty = false;
 
 const cache = new MatteCache();
 let session = 0; // change à chaque fichier ouvert
-const cacheTag = (model = settings.model) => [media.session, model, ...Object.values(media.crop ?? {})].join();
+const cacheTag = (model = modelOf(settings)) => [media.session, model, ...Object.values(media.crop ?? {})].join();
 
 /** Zones où la couleur l'emporte sur l'IA, gardées avec le masque tant que la couleur ne change pas. */
 function trustOf({ mode, key }, frame, w, h, matte, entry) {
@@ -174,13 +182,34 @@ function trustOf({ mode, key }, frame, w, h, matte, entry) {
 /** Donne au rendu l'image, et la couleur du fond vert en chaque endroit. */
 function setFrame(look, frame, w, h, stage = compositor) {
   stage.setSource(frame, w, h);
-  stage.setPlate(look.mode === 'ai' ? null : plateMap(frame, w, h, look.key));
+  stage.setPlate(look.mode === 'ai' || look.mode === 'depth' ? null : plateMap(frame, w, h, look.key));
 }
 
 /** Donne le masque au rendu et, en mode combiné, repère où la couleur doit l'emporter. */
 function applyMatte(look, frame, w, h, matte, entry, stage = compositor) {
+  if (look.mode === 'depth' && look.distance === null) guessDistance(look, matte);
+  if (stage === compositor) media.map = look.mode === 'depth' ? matte : null; // pour viser une distance dans l'image
   stage.setMatte(matte);
   stage.setTrust(trustOf(look, frame, w, h, matte, entry));
+}
+
+/** Première limite d'un fichier ; ce n'est pas un geste de l'utilisateur, donc rien à annuler. */
+function guessDistance(look, matte) {
+  look.distance = bestDistance(matte);
+  if (look !== settings) return;
+  if (media.mark?.look.mode === 'depth') media.mark = { ...media.mark, look: { ...media.mark.look, distance: look.distance } };
+  syncControls();
+  keep();
+}
+
+/** Masque d'une image : sujet repéré par l'IA, ou distance de chaque point. */
+async function matteOf(frame, w, h, look, time = 0) {
+  const target = media, model = modelOf(look), video = !!target.video;
+  if (model !== 'depth') return segmenter.run(frame, w, h, model, video);
+  const { full, crop } = target, rect = crop ? [crop.x / full.w, crop.y / full.h, crop.w / full.w, crop.h / full.h] : [0, 0, 1, 1];
+  const { base, ...matte } = await segmenter.run(frame, w, h, model, video, { series: target.session, time, rect, base: target.base });
+  if (base) target.base = base;
+  return matte;
 }
 
 /** Conseil à donner quand un modèle ne se charge pas. */
@@ -199,7 +228,7 @@ async function refreshAI() {
   if (!media || settings.mode === 'chroma' || exporting || cropping) return;
   if (aiBusy) { aiDirty = true; return; }
   aiBusy = true;
-  const target = media, { crop } = media, model = settings.model;
+  const target = media, { crop } = media, model = modelOf(settings);
   let frame = null;
   try {
     let matte, entry = null, time = 0;
@@ -214,11 +243,11 @@ async function refreshAI() {
     frame = target.bitmap ?? await createImageBitmap(source());
     if (!matte) {
       const tag = cache.tag, exact = time === target.shown;
-      matte = await segmenter.run(frame, frame.width, frame.height, model, !!target.video);
+      matte = await matteOf(frame, frame.width, frame.height, settings, time);
       if (target.bitmap) matted = { bitmap: target.bitmap, model, matte };
       else if (exact && cache.tag === tag) entry = cache.set(time, matte, false);
     }
-    if (media === target && settings.mode !== 'chroma' && settings.model === model && media.crop === crop && !exporting && !cropping && !(target.video && !target.video.paused)) {
+    if (media === target && settings.mode !== 'chroma' && modelOf(settings) === model && media.crop === crop && !exporting && !cropping && !(target.video && !target.video.paused)) {
       setFrame(settings, frame, frame.width, frame.height);
       applyMatte(settings, frame, frame.width, frame.height, matte, entry);
       if (target.video) touchAt(time);
@@ -265,7 +294,7 @@ async function playFrame(time) {
   let frame = null;
   try {
     frame = await createImageBitmap(source(k), { resizeWidth: w, resizeHeight: h, resizeQuality: 'medium' });
-    const matte = await segmenter.run(frame, w, h, settings.model, true);
+    const matte = await matteOf(frame, w, h, settings, time);
     if (media !== target || cache.tag !== tag) return;
     const entry = cache.set(time, matte, false);
     setStatus(null);
@@ -286,10 +315,10 @@ function prepare() {
   preparing?.abort();
   preparing = null;
   // Le modèle le plus précis est trop lourd pour tourner sans qu'on le demande.
-  if (!media?.video || !media.video.paused || exporting || cropping || trying || settings.mode === 'chroma' || settings.model === 'precise') return;
+  if (!media?.video || !media.video.paused || exporting || cropping || trying || settings.mode === 'chroma' || modelOf(settings) === 'precise') return;
   prepareTimer = setTimeout(async () => {
     const { signal } = preparing = new AbortController();
-    const target = media, look = { mode: settings.mode, key: settings.key }, { model } = settings;
+    const target = media, look = { ...settings }, model = modelOf(look);
     const { file, crop, cut } = target, ranges = kept(cut);
     cache.use(cacheTag());
     const goal = [cache.tag, ranges, look.mode === 'mix' && look.key].join();
@@ -303,10 +332,10 @@ function prepare() {
       for (const [a, b] of parts) {
         if (b - a < 0.002) continue;
         let previous = null;
-        for await (const { canvas: frame, time } of smallFrames({ file, crop, start: a, end: b, long: model === 'live' ? 512 : 1024, signal })) {
+        for await (const { canvas: frame, time } of smallFrames({ file, crop, start: a, end: b, long: longOf(model), signal })) {
           let entry = cache.get(time);
           if (!entry?.final) {
-            const matte = steady(await segmenter.run(frame, frame.width, frame.height, model, true), previous);
+            const matte = steady(await matteOf(frame, frame.width, frame.height, look, time), previous);
             if (signal.aborted) return;
             entry = cache.set(time, matte, true);
           }
@@ -544,8 +573,8 @@ $('closing-yes').onclick = async () => { await store.clear().catch(() => {}); lo
 /** Met de côté les réglages du fichier affiché, pour les retrouver en y revenant. */
 function stash() {
   if (!media) return;
-  const { clip, cut, crop, ratio, fps, strokes } = media;
-  clip.saved = { look: { ...settings }, cut, crop, ratio, fps, strokes };
+  const { clip, cut, crop, ratio, fps, strokes, base } = media;
+  clip.saved = { look: { ...settings }, cut, crop, ratio, fps, strokes, base };
 }
 
 let opening = 0;
@@ -576,9 +605,9 @@ async function openClip(clip, { quiet = false } = {}) {
   if (media?.video) { media.video.pause(); media.video.removeAttribute('src'); URL.revokeObjectURL(media.url); }
   // L'IA lit peut-être encore l'ancien bitmap : on le laisse au ramasse-miettes.
   if (cropping) closeCrop();
-  const { look, crop = null, ratio, fps = 25, cut = next.cut, strokes = [] } = clip.saved ?? {};
+  const { look, crop = null, ratio, fps = 25, cut = next.cut, strokes = [], base } = clip.saved ?? {};
   const full = { w: next.width, h: next.height };
-  media = { ...next, session: ++session, clip, file: clip.file, name: clip.name, full, crop, ratio, fps, cut, strokes, bitmap };
+  media = { ...next, session: ++session, clip, file: clip.file, name: clip.name, full, crop, ratio, fps, cut, strokes, base, bitmap };
   $('filename').textContent = clip.file.name || 'Image collée';
 
   const screen = detectScreen(next.whole ?? media.video, full.w, full.h);
@@ -588,11 +617,11 @@ async function openClip(clip, { quiet = false } = {}) {
   const model = look?.model ?? (media.kind === 'video' ? 'live' : navigator.gpu ? 'precise' : 'fast');
   const mode = look?.mode ?? (!screen ? 'ai' : screen.partial ? 'mix' : 'chroma');
   // Inutile de finir de charger un modèle dont le nouveau fichier ne se servira pas.
-  if (aiBusy && !quiet && (mode === 'chroma' || model !== settings.model)) segmenter.cancel();
+  if (aiBusy && !quiet && (mode === 'chroma' || modelOf({ mode, model }) !== modelOf(settings))) segmenter.cancel();
   Object.assign(settings, defaultsFor(model), { mode }, look);
   $('detected').textContent = (screen
     ? `Fond ${screen.name} reconnu.${screen.partial ? ' Il ne remplit pas l’image : l’IA enlève ce qui dépasse autour.' : ''}`
-    : 'Pas de fond vert reconnu : le sujet est repéré automatiquement.')
+    : 'Pas de fond vert reconnu : le sujet est repéré automatiquement. Pour garder aussi le décor au premier plan, choisissez « Distance ».')
     + (media.reduced ? ` Image réduite à ${full.w} × ${full.h} px pour tenir en mémoire.` : '');
 
   $('format').replaceChildren(...FORMATS[media.kind].map(([v, label]) => new Option(label, v)));
@@ -913,6 +942,7 @@ async function restore(state) {
   if (redoAI && aiBusy) segmenter.cancel();
   Object.assign(media, { strokes: [...state.strokes], ratio: state.ratio, cut: state.cut });
   showError(null);
+  if (redoAI) compositor.setMatte(null);
   syncControls();
   syncHistory();
   if (media.video) syncCut();
@@ -1127,7 +1157,7 @@ function trackAll() {
 function setBrush(type) {
   if (type && (exporting || !media)) return;
   if (type && cropping) applyCrop();
-  if (type) { setPicking(false); setSelecting(null); }
+  if (type) { setPicking(null); setSelecting(null); }
   brush = type;
   for (const name of ['erase', 'keep']) $(`brush-${name}`).setAttribute('aria-pressed', String(brush === name));
   scroller.classList.toggle('brushing', !!brush);
@@ -1205,7 +1235,7 @@ let choice = null;    // { object, list, level } : dernier objet choisi, encore 
 function setSelecting(type) {
   if (type && (exporting || !media)) return;
   if (type && cropping) applyCrop();
-  if (type) { setPicking(false); setBrush(null); media.video?.pause(); }
+  if (type) { setPicking(null); setBrush(null); media.video?.pause(); }
   selecting = type;
   for (const name of ['erase', 'keep']) $(`select-${name}`).setAttribute('aria-pressed', String(selecting === name));
   scroller.classList.toggle('selecting', !!selecting);
@@ -1216,7 +1246,7 @@ function setSelecting(type) {
 $('select-erase').onclick = () => setSelecting(selecting === 'erase' ? null : 'erase');
 $('select-keep').onclick = () => setSelecting(selecting === 'keep' ? null : 'keep');
 
-function dropTools() { setPicking(false); setBrush(null); setSelecting(null); }
+function dropTools() { setPicking(null); setBrush(null); setSelecting(null); }
 
 function setChoice(next) {
   choice = next;
@@ -1329,7 +1359,7 @@ for (const [group, list] of Object.entries(SLIDERS)) {
     number.oninput = () => { if (number.value !== '' && number.checkValidity()) set(+number.value); };
     number.onblur = () => row.sync();
     row.sync = () => { range.value = number.value = settings[name]; };
-    row.querySelector('label').ondblclick = () => { set(defaultsFor(settings.model)[name]); row.sync(); };
+    row.querySelector('label').ondblclick = () => { set(defaultsFor(settings.model)[name]); row.sync(); if (settings[name] === null) refresh(); };
     host.append(row);
   }
 }
@@ -1346,13 +1376,19 @@ function syncControls() {
 function setPicking(on) {
   if (on) { setBrush(null); setSelecting(null); }
   picking = on;
-  $('dropper').setAttribute('aria-pressed', String(on));
-  label('dropper', on ? 'Cliquez sur le fond…' : 'Prélever dans l’image');
-  scroller.classList.toggle('picking', on);
+  $('dropper').setAttribute('aria-pressed', String(on === 'color'));
+  label('dropper', on === 'color' ? 'Cliquez sur le fond…' : 'Prélever dans l’image');
+  $('aim').setAttribute('aria-pressed', String(on === 'distance'));
+  label('aim', on === 'distance' ? 'Cliquez dans l’image…' : 'Viser dans l’image');
+  scroller.classList.toggle('picking', !!on);
   render();
 }
 
-radios('mode').forEach((r) => { r.onchange = () => { settings.mode = r.value; if (aiBusy) segmenter.cancel(); setPicking(false); showError(null); syncControls(); refresh(); }; });
+radios('mode').forEach((r) => { r.onchange = () => {
+  // Une carte de distance n'est pas un masque de sujet, ni l'inverse : en attendant la bonne, on montre l'original.
+  if ((settings.mode === 'depth') !== (r.value === 'depth')) compositor.setMatte(null);
+  settings.mode = r.value; if (aiBusy) segmenter.cancel(); setPicking(null); showError(null); syncControls(); refresh();
+}; });
 radios('model').forEach((r) => { r.onchange = () => {
   // Les réglages de bord suivent le modèle, sauf si l'utilisateur les a déjà modifiés.
   for (const [name, value] of Object.entries(EDGES[settings.model])) if (settings[name] === value) settings[name] = EDGES[r.value][name];
@@ -1369,7 +1405,8 @@ $('key').oninput = (e) => {
   settings.key = [1, 3, 5].map((i) => parseInt(e.target.value.slice(i, i + 2), 16));
   refresh();
 };
-$('dropper').onclick = () => setPicking(!picking);
+$('dropper').onclick = () => setPicking(picking === 'color' ? null : 'color');
+$('aim').onclick = () => setPicking(picking === 'distance' ? null : 'distance');
 $('reset').onclick = () => {
   const { mode, model } = settings;
   Object.assign(settings, defaultsFor(model), { mode });
@@ -1383,6 +1420,13 @@ canvas.onclick = (e) => {
   const box = canvas.getBoundingClientRect();
   const x = ((e.clientX - box.left) / box.width) * media.width;
   const y = ((e.clientY - box.top) / box.height) * media.height;
+  if (picking === 'distance') {
+    if (aiBusy || !media.map) return; // la carte de cette image arrive, le message d'attente le dit
+    settings.distance = distanceBehind(media.map, x / media.width, y / media.height);
+    syncControls();
+    setPicking(null);
+    return;
+  }
   const ctx = new OffscreenCanvas(7, 7).getContext('2d');
   ctx.drawImage(source(), 3 - Math.floor(x), 3 - Math.floor(y));
   const { data } = ctx.getImageData(0, 0, 7, 7);
@@ -1394,7 +1438,7 @@ canvas.onclick = (e) => {
   }
   if (sum[3]) settings.key = sum.slice(0, 3).map((v) => Math.round(v / sum[3]));
   syncControls();
-  setPicking(false);
+  setPicking(null);
   refresh();
 };
 panel.onsubmit = (e) => e.preventDefault();
@@ -1425,7 +1469,7 @@ const outSize = (m, k = scaleOf(m)) => [m.width, m.height].map((v) => (k < 1 ? M
 const soundRate = (type, on) => (!on ? 0 : type === 'webm' ? 16e3 : type === 'prores' ? 192e3 : 0);
 
 /** De quoi reconnaître un essai encore valable : tout ce qui change le temps ou le poids. */
-const trialKey = () => [media.session, output[media.kind], scaleOf(media), JSON.stringify([settings, media.crop, media.kind === 'video' && kept(media.cut)]), media.strokes.length, matted?.bitmap === media.bitmap && matted?.model].join();
+const trialKey = () => [media.session, output[media.kind], scaleOf(media), JSON.stringify([settings, media.crop, media.kind === 'video' && kept(media.cut)]), media.strokes.length, matted?.bitmap === media.bitmap && matted?.model, media.base?.top].join();
 
 function planOf(clip) {
   const shown = clip === media?.clip, type = output[clip.kind];
@@ -1435,7 +1479,7 @@ function planOf(clip) {
   const frame = { kind: 'video', width: crop?.w ?? info.width, height: crop?.h ?? info.height }, [w, h] = outSize(frame);
   const length = cut ? lengthOf(cut) : info.duration, frames = Math.max(1, Math.round(length * (fps ?? info.fps)));
   const ready = shown && cache.tag === cacheTag() ? Math.min(frames, cache.times.filter((t) => kept(cut).some(([a, b]) => t >= a - 0.02 && t < b)).length) : 0;
-  return { type, mode: look?.mode ?? info.mode, model: look?.model ?? 'live', pixels: w * h, frames, length, ready, sound: soundRate(type, info.sound) };
+  return { type, mode: look?.mode ?? info.mode, model: modelOf({ mode: look?.mode, model: look?.model ?? 'live' }), pixels: w * h, frames, length, ready, sound: soundRate(type, info.sound) };
 }
 /** Ce qui rend l'essai d'un fichier encore valable quand on passe à un autre. */
 const measureOf = ({ type, mode, pixels }) => [type, mode, pixels].join();
@@ -1479,7 +1523,7 @@ async function runTrial(key) {
 
 /** Une photo se compte exactement : on l'exporte pour de bon. */
 async function tryImage(signal) {
-  if (settings.mode !== 'chroma' && matted?.bitmap !== media.bitmap) return null;
+  if (settings.mode !== 'chroma' && (matted?.bitmap !== media.bitmap || matted.model !== modelOf(settings))) return null;
   const [w, h] = [media.width, media.height], stage = await trialCanvas();
   if (settings.mode !== 'chroma') applyMatte(settings, media.bitmap, w, h, matted.matte, undefined, stage);
   else { stage.setMatte(null); stage.setTrust(null); }
@@ -1509,10 +1553,10 @@ async function tryVideo(signal) {
       const entry = same ? cache.get(a + 0.5 / fps, 1 / fps) : null;
       if (entry) { known.set(a, entry.matte); continue; }
       const { smallFrames } = await import('./video.js');
-      for await (const { canvas: frame } of smallFrames({ file, crop, start: a, end: a + 0.5 / fps, long: look.model === 'live' ? 512 : 1024, signal })) {
-        known.set(a, await segmenter.run(frame, frame.width, frame.height, look.model, true));
+      for await (const { canvas: frame, time } of smallFrames({ file, crop, start: a, end: a + 0.5 / fps, long: longOf(modelOf(look)), signal })) {
+        known.set(a, await matteOf(frame, frame.width, frame.height, look, time));
         // Au premier calcul, le chargement du modèle fausse la durée : on recommence.
-        if (known.size === 1) await segmenter.run(frame, frame.width, frame.height, look.model, true);
+        if (known.size === 1) await matteOf(frame, frame.width, frame.height, look, time);
         break;
       }
       setStatus(null);
@@ -1623,9 +1667,9 @@ async function writeTo(folder, blob, name) {
 
 async function makeImage(type, signal) {
   if (settings.mode !== 'chroma') {
-    const { bitmap } = media, { model } = settings;
+    const { bitmap } = media, model = modelOf(settings);
     if (matted?.bitmap !== bitmap || matted.model !== model) {
-      matted = { bitmap, model, matte: await segmenter.run(bitmap, media.width, media.height, model, false) };
+      matted = { bitmap, model, matte: await matteOf(bitmap, media.width, media.height, settings) };
     }
     setStatus(null);
     signal.throwIfAborted();
@@ -1658,7 +1702,7 @@ async function makeVideo(type, signal, onProgress, safe) {
     signal.throwIfAborted();
     if (frozen.mode !== 'chroma') {
       const first = !previous, known = ready ? cache.get(time, 0.5 / fps) : null, entry = known?.final ? known : null;
-      previous = entry?.matte ?? steady(await segmenter.run(frame, frame.width, frame.height, frozen.model, true), previous);
+      previous = entry?.matte ?? steady(await matteOf(frame, frame.width, frame.height, frozen, time), previous);
       if (first) setStatus(null); // le modèle est chargé
       applyMatte(frozen, frame, frame.width, frame.height, previous, entry);
     }
@@ -1885,6 +1929,7 @@ addEventListener('beforeinstallprompt', (e) => {
   $('size-precise').textContent = `Modèle de ${half ? 123 : 192} Mo à charger une fois.`
     + (adapter ? '' : ' Très lent sur ce navigateur, sans accélération graphique.');
   $('size-select').textContent = `Modèle de ${half ? 30 : 41} Mo à charger une fois.`;
+  $('size-depth').textContent = `Modèle de ${adapter ? (half ? 50 : 99) : 27} Mo à charger une fois.`;
   $('size-live').textContent = 'Modèle de 0,5 Mo à charger une fois.';
   $('size-fast').textContent = `Modèle de ${adapter ? (half ? 13 : 26) : 7} Mo à charger une fois.`;
 })();

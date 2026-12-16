@@ -16,6 +16,7 @@ Tout se passe dans le navigateur : aucun fichier n'est envoyé sur un serveur.
 - **Annuler, rétablir** : réglages, coupes, recadrage et retouches, séparément pour chaque fichier.
 - **Zoom** : molette sur l'image, et Ctrl + molette sur la timeline.
 - **Sans fond vert** : détourage par IA, avec trois modèles, du plus rapide au plus précis.
+- **Par distance** : garde tout le premier plan, décor compris, et enlève ce qui est plus loin. La limite est proposée automatiquement, se vise d'un clic dans l'image ou se règle au curseur. En vidéo, chaque image est recalée sur la précédente pour que la limite ne bouge pas.
 - **Plusieurs fichiers à la fois** : photos et vidéos mélangées, réglages propres à chacune ou copiés sur toutes, export de tout le lot dans un dossier (Chrome, Edge) ou en téléchargements successifs. Un fichier en échec est retenté une fois, n'arrête pas les autres, et sa cause s'affiche.
 - **Passage à garder** : timeline avec vignettes, son et timecode ; seul le passage choisi est calculé et exporté. Le clip peut être coupé en plusieurs bouts, et les bouts inutiles retirés.
 - **Recadrage** : cadre libre ou 16:9, 9:16, 1:1, 4:5, pour les photos et les vidéos.
@@ -77,6 +78,7 @@ Mesures sur une puce Intel UHD (i7-11800H), export 1080p avec l'encodage :
 | Fond vert | 0,05 s |
 | IA « Personne, très rapide » | 0,1 s |
 | IA « Personnes, plus fin » | 0,4 s |
+| Par distance (720p) | 0,35 s |
 
 Sur un PC portable à deux cartes graphiques, Chrome utilise souvent la moins puissante. Pour les deux modèles les plus lourds :
 **Paramètres Windows → Système → Écran → Graphiques → Chrome → Options → Hautes performances**, puis relancer Chrome.
@@ -93,6 +95,7 @@ Sur un PC portable à deux cartes graphiques, Chrome utilise souvent la moins pu
 | `js/screen.js` | Détection du fond vert et de sa place dans l'image |
 | `js/segment.worker.js` | Modèles IA, dans un worker |
 | `js/segmenter.js` | Dialogue avec le worker, stabilisation entre images |
+| `js/depth.js` | Détourage par distance : limite proposée ou visée, échelle commune aux images d'une vidéo |
 | `js/video.js` | Décodage et export vidéo (WebCodecs) |
 | `js/cache.js` | Masques calculés d'avance |
 | `js/touch.js`, `js/track.js` | Retouches au pinceau et suivi du mouvement |
@@ -111,7 +114,7 @@ Un nouveau fichier JavaScript s'ajoute à la liste `FILES` de `sw.js`. Si une bi
 
 ## Composants tiers
 
-Chargés à l'usage depuis jsDelivr et Hugging Face, versions figées.
+Chargés à l'usage depuis jsDelivr et Hugging Face, versions figées. Tous sont gratuits et libres, usage commercial compris. Les modèles tournent sur l'appareil du visiteur : ni serveur, ni clé, ni coût à l'utilisation.
 
 | Composant | Licence |
 |---|---|
@@ -121,5 +124,6 @@ Chargés à l'usage depuis jsDelivr et Hugging Face, versions figées.
 | [MediaPipe Selfie Segmentation](https://huggingface.co/onnx-community/mediapipe_selfie_segmentation) (personne, très rapide) | Apache 2.0 |
 | [MODNet](https://huggingface.co/Xenova/modnet) (personnes) | Apache 2.0 |
 | [EdgeTAM](https://huggingface.co/onnx-community/EdgeTAM-ONNX) (choix au clic) | Apache 2.0 |
+| [Depth Anything V2 Small](https://huggingface.co/onnx-community/depth-anything-v2-small) (distance) ; les versions plus grandes de ce modèle interdisent l'usage commercial | Apache 2.0 |
 | [BiRefNet lite](https://huggingface.co/wonfy/BiRefNet_lite-ONNX-webgpu) (tout sujet) | MIT |
 | [BiRefNet lite 512](https://huggingface.co/studioludens/birefnet-lite-512) (sans WebGPU complet) | MIT |

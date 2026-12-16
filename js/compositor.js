@@ -123,8 +123,9 @@ void main() {
 // C'est ce qui rend les mèches de cheveux et le flou de mouvement.
 const FRAG_REFINE = `${COMMON}
 ${NEAREST}
-uniform sampler2D uSrc, uAlpha, uFront, uBack, uTouch;
-uniform float uBand, uDetail, uBusy, uSoft, uFrom;
+uniform sampler2D uSrc, uAlpha, uFront, uBack, uTouch, uMatte;
+uniform float uBand, uDetail, uBusy, uSoft, uFrom, uLimit;
+uniform vec2 uReach;
 uniform vec4 uTouchRect;
 void main() {
   float a = texture(uAlpha, uv).r;
@@ -144,6 +145,17 @@ void main() {
     // Seul un contour flou peut cacher du fond dans un pixel jugé opaque : sans cela, des cheveux gris
     // passeraient pour un mélange de peau et de vert.
     if (t < a) trust *= mix(1.0, smoothstep(0.08, 0.26, textureLod(uAlpha, uv, uSoft).g), smoothstep(0.5, 1.0, a));
+    if (uLimit > 0.0) {
+      // Par distance : seule une silhouette bien détachée se lit dans les couleurs. Un sol qui passe tout
+      // près de la limite y sèmerait des pointillés.
+      float near = 0.0, far = 1.0;
+      for (int i = 0; i < 8; i++) {
+        float m = texture(uMatte, uv + vec2(cos(float(i) * 0.7854), sin(float(i) * 0.7854)) * uReach).r;
+        near = max(near, m);
+        far = min(far, m);
+      }
+      trust *= smoothstep(1.06, 1.16, near / uLimit) * (1.0 - smoothstep(0.8, 0.92, far / uLimit));
+    }
     a = mix(a, clamp((t - 0.03) / 0.94, 0.0, 1.0), trust * uDetail);
     vec2 touch = texture(uTouch, uTouchRect.xy + uv * uTouchRect.zw).rg;
     a = max(a, touch.g) * (1.0 - touch.r);
@@ -398,18 +410,20 @@ export class Compositor {
 
   render(s, view = 'result') {
     const gl = this.gl, { alpha, sure, refine, rim, morph, blur, final } = this.programs;
-    const mode = { chroma: 0, ai: 1, mix: 2 }[s.mode];
+    const mode = { chroma: 0, ai: 1, depth: 1, mix: 2 }[s.mode];
     const key = s.key.map((v) => v / 255);
     if (!this.hasPlate) { this.setPlate({ data: new Uint8Array([...s.key.map(Math.round), 255]), width: 1, height: 1 }); this.hasPlate = false; }
     const hi = 1 - (s.tolerance / 100) * 0.9, lo = hi * (1 - s.softness / 100) * 0.97;
-    const half = 0.48 * (1 - s.hardness / 100) + 0.01, mid = 0.02 + (s.threshold / 100) * 0.96;
+    let half = 0.48 * (1 - s.hardness / 100) + 0.01, mid = 0.02 + (s.threshold / 100) * 0.96;
+    // Par distance, la limite suit directement le réglage ; à fond, il ne manque que le ciel.
+    if (s.mode === 'depth') { half = 0.012 + 0.3 * (s.fade / 100) ** 1.5; mid = 1 - (s.distance ?? 50) / 100; }
 
     let [cur, next] = this.targets;
     const swap = () => { [cur, next] = [next, cur]; };
     this.#pass(alpha, cur, { uSrc: this.src, uMatte: this.matte, uTrust: this.trust, uTouch: this.touch, uPlate: this.plate, uObjects: this.objects }, (u) => {
       gl.uniform1i(u.uMode, mode);
       gl.uniform2f(u.uRange, lo, hi);
-      gl.uniform2f(u.uCut, Math.max(0, mid - half), Math.min(1, mid + half));
+      gl.uniform2f(u.uCut, Math.max(0, mid - half), Math.max(0.004, Math.min(1, mid + half)));
       gl.uniform1f(u.uShade, s.shade / 100);
       gl.uniform4fv(u.uTouchRect, this.touchRect);
     });
@@ -428,7 +442,9 @@ export class Compositor {
       neighbours();
       // Chaque passage écarte des couleurs « sûres » celles qui étaient encore mélangées.
       for (let i = 0; s.detail && i < PASSES; i++) {
-        this.#pass(refine, next, { uSrc: this.src, uAlpha: cur.tex, uFront: front.tex, uBack: back.tex, uTouch: this.touch }, (u) => {
+        this.#pass(refine, next, { uSrc: this.src, uAlpha: cur.tex, uFront: front.tex, uBack: back.tex, uTouch: this.touch, uMatte: this.matte }, (u) => {
+          gl.uniform1f(u.uLimit, s.mode === 'depth' ? mid : 0);
+          gl.uniform2f(u.uReach, long / 110 / this.width, long / 110 / this.height);
           gl.uniform1f(u.uBand, band);
           gl.uniform1f(u.uSoft, Math.log2(long / 80));
           gl.uniform1f(u.uDetail, s.detail / 100);

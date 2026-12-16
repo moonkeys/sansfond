@@ -183,10 +183,11 @@ main[data-many] { grid-template: "pool stage panel" minmax(0, 1fr) "timeline tim
 
 .seg { display: inline-flex; padding: 2px; gap: 2px; background: var(--base); border-radius: var(--radius); }
 .seg.wide { display: flex; }
-.seg.wide label { flex: 1; text-align: center; }
+.seg.wide label { flex: 1 1 auto; text-align: center; }
 .seg input, .backs input, .choices input { position: absolute; opacity: 0; pointer-events: none; }
 .seg label, .backs label, .choices label { position: relative; }
 .seg span { display: block; padding: 3px 10px; border-radius: 3px; cursor: pointer; color: var(--soft); }
+.seg.wide span { padding-inline: 4px; white-space: nowrap; }
 .seg span:hover { color: var(--ink); }
 .seg :checked + span { background: #4a4a4a; color: #fff; }
 .seg :focus-visible + span, .backs :focus-visible + span, .choices :focus-visible + span { outline: 2px solid var(--accent); outline-offset: 1px; }
@@ -207,7 +208,7 @@ main[data-many] { grid-template: "pool stage panel" minmax(0, 1fr) "timeline tim
 .panel details:not([open]) summary::after { transform: rotate(-45deg); margin-top: 0; }
 .panel summary::-webkit-details-marker { display: none; }
 .panel summary:focus-visible { outline-offset: -2px; }
-.panel[data-mode="chroma"] [data-mode="ai mix"], .panel[data-mode="ai"] [data-mode="chroma mix"] { display: none; }
+.panel:not([data-mode="depth"]) [data-mode="depth"], .panel[data-mode="depth"] [data-mode$="mix"], .panel[data-mode="chroma"] [data-mode="ai mix"], .panel[data-mode="ai"] [data-mode="chroma mix"] { display: none; }
 .note { color: var(--soft); text-wrap: pretty; }
 .note:empty { display: none; }
 .note.warn { color: #ff9d8a; }

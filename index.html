@@ -39,6 +39,8 @@
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
     <symbol id="i-undo" viewBox="0 0 24 24"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></symbol>
     <symbol id="i-mouse-pointer-click" viewBox="0 0 24 24"><path d="M14 4.1 12 6"/><path d="m5.1 8-2.9-.8"/><path d="m6 12-1.9 2"/><path d="M7.2 2.2 8 5.1"/><path d="M9.037 9.69a.498.498 0 0 1 .653-.653l11 4.5a.5.5 0 0 1-.074.949l-4.349 1.041a1 1 0 0 0-.74.739l-1.04 4.35a.5.5 0 0 1-.95.074z"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"/><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"/></symbol>
+    <symbol id="i-crosshair" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M22 12h-4"/><path d="M6 12H2"/><path d="M12 6V2"/><path d="M12 22v-4"/></symbol>
     <symbol id="i-scissors" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><path d="M8.12 8.12 12 12"/><path d="M20 4 8.12 15.88"/><circle cx="6" cy="18" r="3"/><path d="M14.8 14.8 20 20"/></symbol>
     <symbol id="i-monitor-down" viewBox="0 0 24 24"><path d="M12 13V7"/><path d="m15 10-3 3-3-3"/><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M12 17v4"/><path d="M8 21h8"/></symbol>
     <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
@@ -147,6 +149,7 @@
             <label><input type="radio" name="mode" value="chroma"><span>Fond vert</span></label>
             <label title="Écran vert qui ne remplit pas l’image : la couleur décide dedans, l’IA autour"><input type="radio" name="mode" value="mix"><span>Vert + IA</span></label>
             <label><input type="radio" name="mode" value="ai"><span>Sans vert</span></label>
+            <label title="Garde tout ce qui est proche, décor compris, et enlève ce qui est loin"><input type="radio" name="mode" value="depth"><span>Distance</span></label>
           </div>
           <p id="detected" class="note"></p>
         </details>
@@ -158,6 +161,14 @@
             <button id="dropper" type="button" class="plain" aria-pressed="false"><svg class="ico" aria-hidden="true"><use href="#i-pipette"/></svg><span>Prélever dans l’image</span></button>
           </div>
           <div class="sliders" data-sliders="chroma"></div>
+        </details>
+
+        <details open data-mode="depth">
+          <summary><svg class="ico" aria-hidden="true"><use href="#i-layers"/></svg>Distance</summary>
+          <div class="sliders" data-sliders="depth"></div>
+          <button id="aim" type="button" class="plain" aria-pressed="false"><svg class="ico" aria-hidden="true"><use href="#i-crosshair"/></svg><span>Viser dans l’image</span></button>
+          <p class="note">Ce qui est proche reste, décor compris ; ce qui est plus loin disparaît. Visez la chose la plus lointaine à garder, ou réglez la distance à la main. <span data-video>Comptez plusieurs secondes de calcul par seconde de vidéo.</span></p>
+          <p class="note"><small id="size-depth"></small></p>
         </details>
 
         <details open data-mode="ai mix">
